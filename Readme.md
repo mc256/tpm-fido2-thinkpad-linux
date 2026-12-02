@@ -175,6 +175,16 @@ Resident credential metadata is stored at:
 
 This file contains credential metadata only (user info, RP info, credential ID). Private keys remain in the TPM and are never written to disk.
 
+### Managing Stored Passkeys
+
+You can source [`contrib/helper-funcs.sh`](contrib/helper-funcs.sh) from your `~/.bashrc` or `~/.zshrc` to list and remove saved resident credentials:
+
+```bash
+source /path/to/tpm-fido2-thinkpad-linux/contrib/helper-funcs.sh
+tpm-keys       # List saved passkeys with numeric IDs
+tpm-rm <id>    # Confirm, back up credentials.json, and remove a passkey
+```
+
 ## Snap Browser Notes
 
 Ubuntu ships Chromium and Firefox as snap packages, which run in a confined sandbox. The virtual FIDO2 device works with snaps because:
