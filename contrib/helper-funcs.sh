@@ -1,5 +1,5 @@
 # Helper functions to list and remove resident passkeys managed by tpm-fido.
-# Compatible with Bash and Zsh.  Requires: python3.
+# Compatible with Bash and Zsh.  Requires: python3 and pgrep.
 # Optional: set TPM_FIDO_CREDS to override the default credentials.json path.
 
 tpm-keys() {
@@ -19,6 +19,9 @@ except json.JSONDecodeError as e:
 	print(f"Error: failed to parse {path}: {e}", file=sys.stderr)
 	sys.exit(1)
 
+if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+	sys.exit("Error: invalid credentials file.")
+
 if not data:
 	print("No passkeys stored.")
 	sys.exit(0)
@@ -30,7 +33,9 @@ for idx, v in enumerate(data):
 	raw_date = str(v.get("created_at") or "")
 	# Trim fractional seconds/timezone into readable "YYYY-MM-DD HH:MM"
 	created = raw_date[:16].replace("T", " ") if len(raw_date) >= 16 else raw_date
-	rows.append((str(idx), site, user, created))
+	# Site and user names can contain terminal controls.
+	rows.append(tuple("".join(c if c.isprintable() else "?" for c in s)
+	                  for s in (str(idx), site, user, created)))
 
 widths = [max(len(r[i]) for r in rows) for i in range(4)]
 
@@ -56,104 +61,80 @@ print("╰─" + "─┴─".join("─" * w for w in widths) + "─╯")
 }
 
 tpm-rm() {
-	local idx="$1"
+	local idx="${1-}"
 	local file="${TPM_FIDO_CREDS:-${HOME}/.local/share/tpm-fido/credentials.json}"
 
-	if ! [[ "${idx}" =~ ^[0-9]+$ ]]; then
+	if [[ $# -ne 1 ]] || ! [[ "${idx}" =~ ^[0-9]+$ ]]; then
 		echo "Usage: tpm-rm <id_number>" >&2
 		return 1
 	fi
 
-	if [[ ! -f "${file}" ]]; then
-		echo "Error: ${file} not found." >&2
-		return 1
-	fi
-
-	local info rc
-	info=$(python3 -c '
-import json, sys
-
-try:
-	with open(sys.argv[1], "r", encoding="utf-8") as f:
-		data = json.load(f)
-except json.JSONDecodeError as e:
-	print(f"Error: failed to parse {sys.argv[1]}: {e}", file=sys.stderr)
-	sys.exit(1)
-
-i = int(sys.argv[2])
-if not (0 <= i < len(data)):
-	sys.exit(2)
-
-rp = str(data[i].get("rp_id") or "unknown")
-user = str(data[i].get("user_name") or "")
-print(f"{rp} ({user})" if user else rp)
-' "${file}" "${idx}")
-	rc=$?
-
-	if [[ ${rc} -eq 2 ]]; then
-		echo "Error: ID ${idx} out of range." >&2
-		return 1
-	elif [[ ${rc} -ne 0 ]]; then
-		return 1
-	fi
-
-	printf "Delete passkey [%s] %s? [y/N] " "${idx}" "${info}"
-	local reply
-	read -r reply
-	if ! [[ "${reply}" =~ ^[Yy]$ ]]; then
-		echo "Aborted."
-		return 0
-	fi
-
-	local was_active=0
-	if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet tpm-fido; then
-		was_active=1
-		systemctl --user stop tpm-fido || return 1
-	elif command -v pgrep >/dev/null 2>&1 && pgrep -x tpm-fido >/dev/null 2>&1; then
-		echo "Error: tpm-fido is running outside systemd. Stop it manually before modifying ${file}." >&2
-		return 1
-	fi
-
-	if ! cp -p "${file}" "${file}.bak"; then
-		[[ ${was_active} -eq 1 ]] && systemctl --user start tpm-fido
-		return 1
-	fi
-
+	# Keep the confirmed snapshot and service cleanup in one process, even
+	# when the caller has enabled errexit or another helper runs concurrently.
 	python3 -c '
-import json, os, sys, tempfile
+import fcntl, json, os, shutil, stat, subprocess, sys, tempfile
+from pathlib import Path
 
-path = sys.argv[1]
-idx = int(sys.argv[2])
+def replace(path, content, mode):
+	fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".credentials.", suffix=".tmp")
+	try:
+		with os.fdopen(fd, "wb") as f:
+			f.write(content)
+			os.fchmod(f.fileno(), mode)
+		os.replace(tmp, path)
+	finally:
+		if os.path.exists(tmp):
+			os.unlink(tmp)
 
-with open(path, "r", encoding="utf-8") as f:
-	data = json.load(f)
+def remove(path, idx):
+	original = path.read_bytes()
+	data = json.loads(original)
+	if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+		sys.exit("Error: invalid credentials file.")
+	if not 0 <= idx < len(data):
+		sys.exit(f"Error: ID {idx} out of range.")
 
-del data[idx]
-mode = os.stat(path).st_mode
-dirpath = os.path.dirname(os.path.abspath(path))
-fd, tmp = tempfile.mkstemp(dir=dirpath, prefix=".credentials.", suffix=".tmp")
+	rp = str(data[idx].get("rp_id") or "unknown")
+	user = str(data[idx].get("user_name") or "")
+	info = f"{rp} ({user})" if user else rp
+	info = "".join(c if c.isprintable() else "?" for c in info)
+	print(f"Delete passkey [{idx}] {info}? [y/N] ", end="", flush=True)
+	if sys.stdin.readline().strip().lower() != "y":
+		print("Aborted.")
+		return
+
+	# Lock the directory until this process exits. The file itself is replaced.
+	lock = os.open(path.parent, os.O_DIRECTORY)
+	fcntl.flock(lock, fcntl.LOCK_EX)
+	service = ["systemctl", "--user"]
+	active = shutil.which("systemctl") and subprocess.run(
+		service + ["is-active", "--quiet", "tpm-fido"]).returncode == 0
+	if active:
+		subprocess.run(service + ["stop", "tpm-fido"], check=True)
+	try:
+		running = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "tpm-fido"],
+		                         stdout=subprocess.DEVNULL).returncode
+		if running == 0:
+			sys.exit("Error: tpm-fido is still running. Stop it before modifying credentials.")
+		if running != 1:
+			sys.exit("Error: cannot verify that tpm-fido has stopped.")
+		if path.read_bytes() != original:
+			sys.exit("Error: credentials changed. Run tpm-keys and try again.")
+
+		mode = stat.S_IMODE(path.stat().st_mode)
+		backup = Path(str(path) + ".bak")
+		replace(backup, original, mode)
+		del data[idx]
+		replace(path, (json.dumps(data, indent=2) + "\n").encode(), mode)
+		print(f"Removed [{idx}] {info} (backup saved to {backup})")
+		print("Note: remaining passkey IDs have shifted; run tpm-keys before deleting another.")
+	finally:
+		if active:
+			subprocess.run(service + ["start", "tpm-fido"], check=True)
+
 try:
-	with os.fdopen(fd, "w", encoding="utf-8") as f:
-		json.dump(data, f, indent=2)
-		f.write("\n")
-	os.chmod(tmp, mode)
-	os.replace(tmp, path)
-except Exception:
-	if os.path.exists(tmp):
-		os.unlink(tmp)
-	raise
+	remove(Path(sys.argv[1]).resolve(strict=True), int(sys.argv[2]))
+except (OSError, ValueError, subprocess.CalledProcessError) as e:
+	sys.exit(f"Error: {e}")
 ' "${file}" "${idx}"
-	rc=$?
-
-	if [[ ${was_active} -eq 1 ]]; then
-		systemctl --user start tpm-fido || rc=1
-	fi
-
-	if [[ ${rc} -ne 0 ]]; then
-		echo "Error: failed to update ${file} (original backed up at ${file}.bak)." >&2
-		return 1
-	fi
-
-	echo "Removed [${idx}] ${info} (backup saved to ${file}.bak)"
-	echo "Note: remaining passkey IDs have shifted; run tpm-keys before deleting another."
 }
