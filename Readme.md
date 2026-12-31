@@ -28,7 +28,9 @@ Other laptops with a TPM 2.0 and an fprintd-compatible fingerprint reader should
 
 ## Quick Start
 
-### Ubuntu 24.04 on amd64
+### Ubuntu 24.04 and 26.04 on amd64
+
+The same package works on both releases. It is built on 24.04.
 
 Download the `.deb` and its `.deb.sha256` file from the
 [latest release](https://github.com/mc256/tpm-fido2-thinkpad-linux/releases/latest).
