@@ -23,9 +23,46 @@ Other laptops with a TPM 2.0 and an fprintd-compatible fingerprint reader should
 - **Multi-browser**: Works with Chromium (snap), Firefox (snap), Google Chrome, and native builds
 - **System tray toggle**: GNOME top bar icon to enable/disable the virtual key (e.g. to switch to a physical YubiKey)
 - **YubiKey auto-switch**: Automatically disables the virtual key when a physical YubiKey is plugged in and re-enables it on removal
+- **Lid switch**: In tray mode the virtual key pauses while the lid is closed, so a docked laptop won't wait for an unreachable fingerprint reader
 - **Systemd service**: Runs as a user service, starts on login
 
 ## Quick Start
+
+### Ubuntu 24.04 on amd64
+
+Download the `.deb` and its `.deb.sha256` file from the
+[latest release](https://github.com/mc256/tpm-fido2-thinkpad-linux/releases/latest).
+Run these commands in the download directory, using the version you downloaded.
+
+```bash
+version=0.1.0
+package="tpm-fido_${version}_amd64.deb"
+sha256sum --check "$package.sha256" && sudo apt install "./$package"
+/usr/bin/tpm-fido --version
+```
+
+The package installs a systemd user unit and device rules. It leaves service
+activation and group membership up to you. Follow [User Setup](#user-setup),
+then reboot to apply the group changes and load the UHID module. From your
+desktop session, run the following commands.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now tpm-fido.service
+systemctl --user status tpm-fido.service
+```
+
+If you previously used the source installer, check `systemctl --user cat tpm-fido`.
+A unit in `~/.config/systemd/user/` overrides the packaged unit. Back up and
+move the old unit out of that directory before reloading systemd. Re-enable
+the packaged unit and restart the service. After a package upgrade, use
+`systemctl --user restart tpm-fido` to load the new binary.
+
+For a Snap browser, connect its [U2F interface](#snap-browser-notes) if needed.
+To uninstall, run `systemctl --user disable --now tpm-fido` followed by
+`sudo apt remove tpm-fido`. Your credential store stays in your home directory.
+
+### Build from source
 
 ```bash
 git clone https://github.com/mc256/tpm-fido2-thinkpad-linux.git
@@ -47,7 +84,7 @@ After installation, open your browser and test at [webauthn.io](https://webauthn
 
 - **TPM 2.0**: Your system must have `/dev/tpmrm0`
 - **Fingerprint reader**: Compatible with fprintd, with at least one finger enrolled
-- **Go 1.21+**: Required to build from source
+- **Go 1.24+**: Required only for source builds
 - **Linux kernel**: `uhid` module (loaded automatically by the installer)
 
 ### User Setup
@@ -82,6 +119,11 @@ To start with auto-switch disabled:
 ```bash
 tpm-fido --mode=daemon --tray --auto-switch=false
 ```
+
+Lid monitoring is independent of YubiKey detection. If both rules pause the
+key, both must clear before it resumes. Manual disable stays in effect.
+Use `--lid-switch=false` to ignore the lid, for example with an external
+reader. Systems without an ACPI lid switch skip this check.
 
 To run without the tray icon (headless):
 ```bash
@@ -150,6 +192,45 @@ journalctl --user -u tpm-fido -f
 systemctl --user restart tpm-fido
 ```
 
+## Configuration
+
+tpm-fido reads an optional config file from `~/.config/tpm-fido/config`. It uses
+a simple `KEY=VALUE` format, one setting per line, with `#` starting a comment
+(inline comments are supported too). If the file is missing, unreadable, or a
+value is invalid, tpm-fido falls back to its default behavior — no restart-time
+errors, no crashes.
+
+A sample file with all supported settings is at
+[`contrib/tpm-fido.conf.sample`](contrib/tpm-fido.conf.sample); copy it to
+`~/.config/tpm-fido/config` and edit as needed:
+
+```bash
+mkdir -p ~/.config/tpm-fido
+cp contrib/tpm-fido.conf.sample ~/.config/tpm-fido/config
+```
+
+For the Debian package, the sample is in
+`/usr/share/doc/tpm-fido/examples/tpm-fido.conf.sample`.
+Restart the user service after changing the file.
+
+### `FPRINTD_FINGER` — which finger to verify
+
+By default, `fprintd-verify` picks the enrolled finger automatically. To pin
+verification to a specific finger, set `FPRINTD_FINGER` to one of:
+
+```
+left-thumb, left-index-finger, left-middle-finger, left-ring-finger, left-little-finger
+```
+Same with `right-`.
+
+```
+# ~/.config/tpm-fido/config
+FPRINTD_FINGER=right-index-finger
+```
+
+Use `fprintd-list $USER` to see which fingers you have enrolled, and
+`fprintd-enroll -f <finger>` to enroll a specific one.
+
 ## How It Works
 
 **Registration (MakeCredential):**
@@ -175,6 +256,22 @@ Resident credential metadata is stored at:
 
 This file contains credential metadata only (user info, RP info, credential ID). Private keys remain in the TPM and are never written to disk.
 
+### Managing Stored Passkeys
+
+You can source [`contrib/helper-funcs.sh`](contrib/helper-funcs.sh) from your `~/.bashrc` or `~/.zshrc` to list and remove saved resident credentials:
+
+```bash
+source /path/to/tpm-fido2-thinkpad-linux/contrib/helper-funcs.sh
+tpm-keys       # List saved passkeys with numeric IDs
+tpm-rm 0       # Confirm removal of the entry currently numbered 0
+```
+
+With the Ubuntu package, use `source /usr/share/tpm-fido/helper-funcs.sh`.
+The helpers use Python 3 and `pgrep` from `procps`. Review the site and user
+before confirming deletion. The helper saves the previous file as
+`credentials.json.bak`. Run `tpm-keys` again after each change because the
+indices can shift. Removing local metadata does not revoke a passkey on a site.
+
 ## Snap Browser Notes
 
 Ubuntu ships Chromium and Firefox as snap packages, which run in a confined sandbox. The virtual FIDO2 device works with snaps because:
@@ -183,7 +280,9 @@ Ubuntu ships Chromium and Firefox as snap packages, which run in a confined sand
 - **Device cgroup** access is granted via custom udev rules that tag the virtual hidraw device with `snap_chromium_chromium` and `snap_firefox_firefox`
 - The `u2f-devices` snap interface may need to be connected for sysfs descriptor access
 
-The installer handles all of this automatically.
+The source installer connects these interfaces automatically. For a package
+install, run `sudo snap connect chromium:u2f-devices` or
+`sudo snap connect firefox:u2f-devices` for each installed Snap browser.
 
 ## Troubleshooting
 
@@ -213,6 +312,12 @@ sudo usermod -aG plugdev $USER
 ### Service won't start after reboot
 - Ensure uhid module loads: `lsmod | grep uhid`
 - If not: `sudo modprobe uhid` and check `/etc/modules-load.d/uhid.conf` exists
+
+## Tests and releases
+
+Run `go test -race ./...` for the Go suite and `make test-deb VERSION=v0.1.0`
+to build and exercise an Ubuntu package. See the [release guide](docs/RELEASING.md)
+for version selection, QA, and publishing.
 
 ## License
 

@@ -3,8 +3,7 @@
 
 BINARY_NAME := tpm-fido
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-BUILD_TIME := $(shell date -u '+%Y-%m-%d_%H:%M:%S')
-LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
 # Build directories
 BUILD_DIR := build
@@ -18,7 +17,7 @@ CC := musl-gcc
 CGO_ENABLED := 1
 STATIC_LDFLAGS := -linkmode external -extldflags '-static' $(LDFLAGS)
 
-.PHONY: all clean build static test install install-daemon uninstall dist dist-complete help
+.PHONY: all clean build static static-nocgo test install install-daemon uninstall dist dist-complete deb test-deb help
 
 # Default target
 all: static
@@ -48,6 +47,14 @@ static-nocgo:
 # Run tests
 test:
 	go test -v ./...
+
+# Release builds accept only a stable SemVer tag. Pass it as data to the script.
+deb test-deb: export RELEASE_TAG := $(VERSION)
+deb:
+	./scripts/build-deb.sh "$$RELEASE_TAG"
+
+test-deb: deb
+	./scripts/test-deb.sh "$$RELEASE_TAG"
 
 # Install to local system
 install: static
@@ -175,6 +182,8 @@ help:
 	@echo "  make build         - Build dynamic binary (development)"
 	@echo "  make static-nocgo  - Build pure Go static binary (no C deps)"
 	@echo "  make test          - Run tests"
+	@echo "  make deb VERSION=v0.1.0      - Build an Ubuntu amd64 package and checksum"
+	@echo "  make test-deb VERSION=v0.1.0 - Build and smoke-test the package"
 	@echo "  make install       - Install binary and Chrome manifest locally"
 	@echo "  make install-daemon - Install daemon mode (virtual HID device)"
 	@echo "  make uninstall     - Remove installed files"

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -12,8 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/psanford/tpm-fido/config"
 	"github.com/psanford/tpm-fido/ctap2"
 	"github.com/psanford/tpm-fido/fidohid"
+	"github.com/psanford/tpm-fido/lidmon"
 	"github.com/psanford/tpm-fido/memory"
 	"github.com/psanford/tpm-fido/nativemsg"
 	"github.com/psanford/tpm-fido/tpm"
@@ -23,16 +26,25 @@ import (
 	"github.com/psanford/tpm-fido/webauthn"
 )
 
+// Set by the release build. Reading it must not require a TPM or a desktop.
+var version = "dev"
+
 var (
-	backend  = flag.String("backend", "tpm", "Backend to use: tpm or memory")
-	device   = flag.String("device", "/dev/tpmrm0", "TPM device path")
-	mode     = flag.String("mode", "native", "Operating mode: native (Chrome extension) or daemon (virtual HID device)")
-	showTray   = flag.Bool("tray", false, "Show system tray icon for toggling the virtual device (daemon mode only)")
-	autoSwitch = flag.Bool("auto-switch", true, "Automatically disable virtual key when a YubiKey is plugged in (tray mode only)")
+	showVersion = flag.Bool("version", false, "Print the version and exit")
+	backend     = flag.String("backend", "tpm", "Backend to use: tpm or memory")
+	device      = flag.String("device", "/dev/tpmrm0", "TPM device path")
+	mode        = flag.String("mode", "native", "Operating mode: native (Chrome extension) or daemon (virtual HID device)")
+	showTray    = flag.Bool("tray", false, "Show system tray icon for toggling the virtual device (daemon mode only)")
+	autoSwitch  = flag.Bool("auto-switch", true, "Automatically disable virtual key when a YubiKey is plugged in (tray mode only)")
+	lidSwitch   = flag.Bool("lid-switch", true, "Automatically disable virtual key while the laptop lid is closed, since the fingerprint reader is unreachable (tray mode only)")
 )
 
 func main() {
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("tpm-fido", version)
+		return
+	}
 
 	// Set up logging to stderr (Native Messaging uses stdout for communication)
 	log.SetOutput(os.Stderr)
@@ -61,15 +73,22 @@ func main() {
 		log.Fatalf("Unknown backend: %s (use 'tpm' or 'memory')", *backend)
 	}
 
-	// Initialize user presence handler
-	presence := userpresence.New()
-	log.Printf("User presence handler initialized")
-
-	// Initialize credential storage for resident keys
+	// Resolve home directory (used for config and credential storage)
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatalf("Failed to get home directory: %v", err)
 	}
+
+	// Load optional user configuration (e.g. which finger to use for
+	// fingerprint verification). Missing/invalid config falls back to
+	// default behavior.
+	cfg := config.Load(homeDir)
+
+	// Initialize user presence handler
+	presence := userpresence.New(cfg.Finger)
+	log.Printf("User presence handler initialized")
+
+	// Initialize credential storage for resident keys
 	storagePath := filepath.Join(homeDir, ".local", "share", "tpm-fido", "credentials.json")
 	storage, err := ctap2.NewCredentialStorage(storagePath)
 	if err != nil {
@@ -141,17 +160,32 @@ func runDaemonHeadless(ctap2Handler *ctap2.Handler) {
 	log.Printf("Daemon stopped")
 }
 
+// Device selection is updated only on the tray event loop. Remember whether
+// the device was stopped automatically so an event cannot undo a manual stop.
+type switchState struct {
+	autoSwitchOn, yubiKeyPresent, lidClosed bool
+	stoppedByAuto                           bool
+}
+
+func (s *switchState) shouldRun(running bool) bool {
+	if (s.autoSwitchOn && s.yubiKeyPresent) || s.lidClosed {
+		s.stoppedByAuto = s.stoppedByAuto || running
+		return false
+	}
+	start := s.stoppedByAuto
+	s.stoppedByAuto = false
+	return running || start
+}
+
 // runDaemonWithTray runs the virtual FIDO2 device with a system tray icon.
 // The tray event loop runs on the main goroutine; the uhid device runs in
 // a background goroutine and can be toggled on/off from the tray menu.
 func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 	var (
-		mu              sync.Mutex
-		dev             *fidohid.Device
-		devCancel       context.CancelFunc
-		autoSwitchOn    = *autoSwitch
-		stoppedByAuto   bool // true if auto-switch disabled the device
-		yubiKeyPresent  bool
+		mu        sync.Mutex
+		devDone   chan struct{}
+		devCancel context.CancelFunc
+		state     = switchState{autoSwitchOn: *autoSwitch}
 	)
 
 	// startDevice creates and runs the virtual HID device in a goroutine.
@@ -159,7 +193,7 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 		mu.Lock()
 		defer mu.Unlock()
 
-		if dev != nil {
+		if devCancel != nil {
 			return // already running
 		}
 
@@ -170,10 +204,11 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 		}
 
 		ctx, c := context.WithCancel(context.Background())
-		dev = d
+		devDone = make(chan struct{})
 		devCancel = c
 
 		go func() {
+			defer close(devDone)
 			log.Printf("Virtual FIDO2 HID device started")
 			if err := d.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Device error: %v", err)
@@ -190,11 +225,10 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 
 		if devCancel != nil {
 			devCancel()
+			// Run owns the device. Let it finish opening and close exactly
+			// once, even if a lid event arrives immediately on startup.
+			<-devDone
 			devCancel = nil
-		}
-		if dev != nil {
-			dev.Close()
-			dev = nil
 		}
 	}
 
@@ -216,13 +250,31 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 	// Create the tray with auto-switch callback.
 	// Declare t first so closures can reference it.
 	var t *tray.Tray
+
+	// Monitor callbacks run on the tray event loop alongside manual toggles.
+	// Decide and apply each transition before handling another event.
+	reconcile := func(reason string) {
+		mu.Lock()
+		running := devCancel != nil
+		mu.Unlock()
+		if enabled := state.shouldRun(running); enabled != running {
+			log.Printf("%s, setting virtual device active=%v", reason, enabled)
+			if enabled {
+				startDevice()
+			} else {
+				stopDevice()
+			}
+			t.SetActive(enabled)
+		}
+	}
+
 	t = tray.New(
 		func() { // onEnable
-			stoppedByAuto = false
+			state.stoppedByAuto = false
 			startDevice()
 		},
 		func() { // onDisable
-			stoppedByAuto = false
+			state.stoppedByAuto = false
 			stopDevice()
 		},
 		func() { // onQuit
@@ -230,65 +282,51 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 			stopDevice()
 		},
 		func(enabled bool) { // onAutoSwitchChanged
-			mu.Lock()
-			autoSwitchOn = enabled
-			wasStoppedByAuto := stoppedByAuto
-			present := yubiKeyPresent
-			mu.Unlock()
-
-			if !enabled && wasStoppedByAuto {
-				log.Printf("auto-switch disabled, re-enabling virtual device")
-				stoppedByAuto = false
-				startDevice()
-				t.SetActive(true)
-			} else if enabled && present {
-				log.Printf("auto-switch enabled with YubiKey present, disabling virtual device")
-				stoppedByAuto = true
-				stopDevice()
-				t.SetActive(false)
-			}
+			state.autoSwitchOn = enabled
+			reconcile(fmt.Sprintf("auto-switch set to %v", enabled))
 		},
 	)
-	t.SetAutoSwitch(autoSwitchOn)
+	t.SetAutoSwitch(state.autoSwitchOn)
 
 	// Start the USB monitor for YubiKey detection
 	mon := &usbmon.Monitor{
 		VendorID: "1050", // Yubico
 		Interval: 2 * time.Second,
 		OnInsert: func(product string) {
-			mu.Lock()
-			yubiKeyPresent = true
-			enabled := autoSwitchOn
-			mu.Unlock()
-
-			t.SetYubiKeyDetected(true, product)
-			if enabled {
-				log.Printf("YubiKey inserted, auto-disabling virtual device")
-				stoppedByAuto = true
-				stopDevice()
-				t.SetActive(false)
-			}
+			t.Dispatch(monCtx, func() {
+				state.yubiKeyPresent = true
+				t.SetYubiKeyDetected(true, product)
+				reconcile("YubiKey inserted")
+			})
 		},
 		OnRemove: func() {
-			mu.Lock()
-			yubiKeyPresent = false
-			enabled := autoSwitchOn
-			wasStoppedByAuto := stoppedByAuto
-			mu.Unlock()
-
-			t.SetYubiKeyDetected(false, "")
-			if enabled && wasStoppedByAuto {
-				log.Printf("YubiKey removed, auto-enabling virtual device")
-				stoppedByAuto = false
-				startDevice()
-				t.SetActive(true)
-			}
+			t.Dispatch(monCtx, func() {
+				state.yubiKeyPresent = false
+				t.SetYubiKeyDetected(false, "")
+				reconcile("YubiKey removed")
+			})
 		},
 	}
 
 	go mon.Run(monCtx)
 
-	log.Printf("Starting system tray icon (auto-switch=%v)", autoSwitchOn)
+	// Disable the virtual device while the lid is closed: the fingerprint
+	// reader can't be touched, so a request would just hang the browser
+	// until it times out instead of letting the site fall back to a password.
+	if *lidSwitch {
+		lid := &lidmon.Monitor{
+			Interval: 2 * time.Second,
+			OnChange: func(closed bool) {
+				t.Dispatch(monCtx, func() {
+					state.lidClosed = closed
+					reconcile(fmt.Sprintf("lid closed=%v", closed))
+				})
+			},
+		}
+		go lid.Run(monCtx)
+	}
+
+	log.Printf("Starting system tray icon (auto-switch=%v)", state.autoSwitchOn)
 	t.Run()
 	log.Printf("Daemon stopped")
 }

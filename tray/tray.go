@@ -7,6 +7,7 @@
 package tray
 
 import (
+	"context"
 	_ "embed"
 	"log"
 
@@ -22,16 +23,18 @@ var iconInactive []byte
 // Tray manages the system tray icon and menu for toggling the virtual
 // FIDO2 device.
 type Tray struct {
-	onEnable             func()
-	onDisable            func()
-	onQuit               func()
-	onAutoSwitchChanged  func(bool)
+	onEnable            func()
+	onDisable           func()
+	onQuit              func()
+	onAutoSwitchChanged func(bool)
 
-	toggle     *systray.MenuItem
-	status     *systray.MenuItem
-	autoSwitch *systray.MenuItem
-	yubiStatus *systray.MenuItem
-	active     bool
+	toggle            *systray.MenuItem
+	status            *systray.MenuItem
+	autoSwitch        *systray.MenuItem
+	yubiStatus        *systray.MenuItem
+	active            bool
+	initialAutoSwitch bool
+	updates           chan func()
 }
 
 // New creates a new Tray. The callbacks are invoked when the user clicks
@@ -45,6 +48,8 @@ func New(onEnable, onDisable, onQuit func(), onAutoSwitchChanged func(bool)) *Tr
 		onQuit:              onQuit,
 		onAutoSwitchChanged: onAutoSwitchChanged,
 		active:              true, // device starts enabled
+		initialAutoSwitch:   true,
+		updates:             make(chan func()),
 	}
 }
 
@@ -52,6 +57,15 @@ func New(onEnable, onDisable, onQuit func(), onAutoSwitchChanged func(bool)) *Tr
 // Must be called from the main goroutine on some platforms.
 func (t *Tray) Run() {
 	systray.Run(t.onReady, t.onExit)
+}
+
+// Dispatch schedules a monitor update on the tray event loop. Startup
+// events wait for menu creation, then run in order with manual toggles.
+func (t *Tray) Dispatch(ctx context.Context, update func()) {
+	select {
+	case t.updates <- update:
+	case <-ctx.Done():
+	}
 }
 
 // SetActive updates the tray icon and menu labels to reflect whether
@@ -74,6 +88,7 @@ func (t *Tray) SetActive(active bool) {
 // SetAutoSwitch updates the auto-switch checkbox state.
 func (t *Tray) SetAutoSwitch(enabled bool) {
 	if t.autoSwitch == nil {
+		t.initialAutoSwitch = enabled
 		return
 	}
 	if enabled {
@@ -108,7 +123,7 @@ func (t *Tray) onReady() {
 
 	systray.AddSeparator()
 
-	t.autoSwitch = systray.AddMenuItemCheckbox("Auto-switch on YubiKey", "Automatically disable virtual key when YubiKey is plugged in", true)
+	t.autoSwitch = systray.AddMenuItemCheckbox("Auto-switch on YubiKey", "Automatically disable virtual key when YubiKey is plugged in", t.initialAutoSwitch)
 
 	t.yubiStatus = systray.AddMenuItem("", "")
 	t.yubiStatus.Disable() // non-clickable
@@ -124,6 +139,8 @@ func (t *Tray) onReady() {
 	go func() {
 		for {
 			select {
+			case update := <-t.updates:
+				update()
 			case <-t.toggle.ClickedCh:
 				if t.active {
 					log.Printf("tray: user requested disable")
