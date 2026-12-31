@@ -179,7 +179,7 @@ systemctl --user enable --now tpm-fido
 
 ## Usage
 
-Once the service is running, any FIDO2/WebAuthn request from a browser will trigger a fingerprint prompt via a desktop notification. Touch your fingerprint sensor to approve.
+Once the service is running, registering or signing in with a passkey triggers a fingerprint prompt via a desktop notification. Touch your fingerprint sensor to approve.
 
 ```bash
 # Check service status
@@ -244,6 +244,12 @@ Use `fprintd-list $USER` to see which fingers you have enrolled, and
 2. Daemon loads the matching key from the TPM
 3. Fingerprint verification confirms user presence
 4. The TPM signs the assertion, which is returned to the browser
+
+Before signing in, a browser may ask which of several credentials this key holds
+(`up=false`). The daemon answers without a fingerprint scan. The answer is marked
+as neither user-present nor user-verified, so sites must not accept it as a
+sign-in, and it contains no account names. Any program that can open the virtual
+key can send such a request.
 
 Key handles are a concatenation of the TPM child key's public/private blobs and a random seed. They can only be used on the same TPM that created them.
 

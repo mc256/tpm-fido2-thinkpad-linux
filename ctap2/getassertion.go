@@ -10,16 +10,34 @@ import (
 )
 
 // GetAssertion handles the authenticatorGetAssertion command
-func (h *Handler) GetAssertion(ctx context.Context, req *GetAssertionRequest) (byte, []byte) {
+func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAssertionRequest) (byte, []byte) {
 	log.Printf("CTAP2 GetAssertion: RPID=%s, allowList=%d credentials", req.RPID, len(req.AllowList))
 
 	// Clear any previous assertion state
-	h.assertionState = nil
+	h.clearAssertionState(channelID)
 
 	// Validate clientDataHash
 	if len(req.ClientDataHash) != 32 {
 		log.Printf("CTAP2 GetAssertion: Invalid clientDataHash length: %d", len(req.ClientDataHash))
 		return StatusInvalidParameter, nil
+	}
+
+	for name, value := range req.Options {
+		if value == nil {
+			log.Printf("CTAP2 GetAssertion: option %q is not a boolean", name)
+			return StatusCBORUnexpectedType, nil
+		}
+	}
+	// Browsers send up=false to ask which credential this authenticator holds
+	// before the real request. Such a request gets no fingerprint prompt, and
+	// its response says that no user was present or verified.
+	upDisabled := req.Options["up"] != nil && !*req.Options["up"]
+	uvRequested := req.Options["uv"] != nil && *req.Options["uv"]
+	// A request for user verification needs a scan even with up=false.
+	userPresent := !upDisabled || uvRequested
+	if _, ok := req.Extensions["hmac-secret"]; ok && upDisabled {
+		log.Printf("CTAP2 GetAssertion: hmac-secret is not allowed with up=false")
+		return StatusUnsupportedOption, nil
 	}
 
 	// Compute rpIdHash
@@ -84,15 +102,48 @@ func (h *Handler) GetAssertion(ctx context.Context, req *GetAssertionRequest) (b
 		matchedCredentials = validCredentials
 	}
 
+	if userPresent {
+		if status := h.confirmAssertion(ctx, req.ClientDataHash, rpIDHash); status != StatusSuccess {
+			return status, nil
+		}
+	} else {
+		log.Printf("CTAP2 GetAssertion: up=false, answering without a fingerprint scan")
+	}
+
+	// Handle the two different paths for response building
+	if matchedFromAllowList != nil {
+		// Non-resident credential path - use the old behavior
+		return h.buildNonResidentAssertionResponse(ctx, matchedFromAllowList, rpIDHash, req.ClientDataHash, req.Extensions, userPresent)
+	}
+
+	// Resident credential path
+	// Store state for GetNextAssertion if multiple credentials
+	if len(matchedCredentials) > 1 {
+		h.storeAssertionState(channelID, &assertionState{
+			credentials:     matchedCredentials,
+			currentIndex:    0,
+			rpIDHash:        rpIDHash,
+			clientDataHash:  req.ClientDataHash,
+			extensionsInput: req.Extensions,
+			userPresent:     userPresent,
+		})
+	}
+
+	// Return the first credential
+	return h.buildAssertionResponse(ctx, matchedCredentials[0], rpIDHash, req.ClientDataHash, req.Extensions, len(matchedCredentials), true, userPresent)
+}
+
+// confirmAssertion waits for the user's fingerprint and returns the CTAP status.
+func (h *Handler) confirmAssertion(ctx context.Context, clientDataHash []byte, rpIDHash [32]byte) byte {
 	// Request user presence
 	var challengeParam, appParam [32]byte
-	copy(challengeParam[:], req.ClientDataHash)
+	copy(challengeParam[:], clientDataHash)
 	copy(appParam[:], rpIDHash[:])
 
 	pinResultCh, err := h.presence.ConfirmPresence("FIDO2 Confirm Auth", challengeParam, appParam)
 	if err != nil {
 		log.Printf("CTAP2 GetAssertion: user presence error: %s", err)
-		return StatusOperationDenied, nil
+		return StatusOperationDenied
 	}
 
 	// Wait for user response with timeout
@@ -103,37 +154,27 @@ func (h *Handler) GetAssertion(ctx context.Context, req *GetAssertionRequest) (b
 	case result := <-pinResultCh:
 		if !result.OK {
 			log.Printf("CTAP2 GetAssertion: User denied or error: %v", result.Error)
-			return StatusOperationDenied, nil
+			return StatusOperationDenied
 		}
 	case <-childCtx.Done():
 		log.Printf("CTAP2 GetAssertion: User presence timeout")
-		return StatusUserActionTimeout, nil
+		return StatusUserActionTimeout
 	}
 
-	// Handle the two different paths for response building
-	if matchedFromAllowList != nil {
-		// Non-resident credential path - use the old behavior
-		return h.buildNonResidentAssertionResponse(ctx, matchedFromAllowList, rpIDHash, req.ClientDataHash, req.Extensions)
-	}
+	return StatusSuccess
+}
 
-	// Resident credential path
-	// Store state for GetNextAssertion if multiple credentials
-	if len(matchedCredentials) > 1 {
-		h.assertionState = &assertionState{
-			credentials:     matchedCredentials,
-			currentIndex:    0,
-			rpIDHash:        rpIDHash,
-			clientDataHash:  req.ClientDataHash,
-			extensionsInput: req.Extensions,
-		}
+// assertionFlags returns the authenticator data flags of an assertion. A
+// fingerprint scan proves both that the user is present and who they are.
+func assertionFlags(userPresent bool) byte {
+	if userPresent {
+		return FlagUserPresent | FlagUserVerified
 	}
-
-	// Return the first credential
-	return h.buildAssertionResponse(ctx, matchedCredentials[0], rpIDHash, req.ClientDataHash, req.Extensions, len(matchedCredentials), true)
+	return 0
 }
 
 // buildNonResidentAssertionResponse builds a response for non-resident (server-side) credentials
-func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *PublicKeyCredentialDescriptor, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}) (byte, []byte) {
+func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *PublicKeyCredentialDescriptor, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}, userPresent bool) (byte, []byte) {
 	// Process hmac-secret extension if present
 	var extensionsOutput []byte
 	log.Printf("CTAP2 GetAssertion: Extensions=%+v", extensions)
@@ -154,7 +195,7 @@ func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *P
 	}
 
 	// Build flags
-	flags := byte(FlagUserPresent | FlagUserVerified)
+	flags := assertionFlags(userPresent)
 	if len(extensionsOutput) > 0 {
 		flags |= FlagExtensionData
 	}
@@ -200,7 +241,7 @@ func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *P
 }
 
 // buildAssertionResponse builds a response for resident (discoverable) credentials
-func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMetadata, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}, totalCredentials int, isFirstResponse bool) (byte, []byte) {
+func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMetadata, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}, totalCredentials int, isFirstResponse, userPresent bool) (byte, []byte) {
 	// Process hmac-secret extension if present
 	var extensionsOutput []byte
 	if isFirstResponse {
@@ -225,7 +266,7 @@ func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMe
 	}
 
 	// Build flags
-	flags := byte(FlagUserPresent | FlagUserVerified)
+	flags := assertionFlags(userPresent)
 	if len(extensionsOutput) > 0 {
 		flags |= FlagExtensionData
 	}
@@ -263,6 +304,11 @@ func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMe
 			Name:        cred.UserName,
 			DisplayName: cred.UserDisplayName,
 		},
+	}
+
+	// Account names must not be revealed without user verification.
+	if !userPresent {
+		resp.User.Name, resp.User.DisplayName = "", ""
 	}
 
 	// Include numberOfCredentials in first response if there are multiple

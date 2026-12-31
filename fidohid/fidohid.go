@@ -86,7 +86,7 @@ const (
 
 // CommandHandler processes CTAP2 commands. Implemented by ctap2.Handler.
 type CommandHandler interface {
-	HandleCommand(ctx context.Context, cmd byte, data []byte) (status byte, response []byte)
+	HandleCommand(ctx context.Context, channelID uint32, cmd byte, data []byte) (status byte, response []byte)
 }
 
 // channel tracks per-channel CTAPHID transaction state
@@ -400,7 +400,7 @@ func (d *Device) handleCBOR(cid uint32, data []byte) {
 	resultCh := make(chan result, 1)
 
 	go func() {
-		status, resp := d.handler.HandleCommand(ctx, ctapCmd, ctapData)
+		status, resp := d.handler.HandleCommand(ctx, cid, ctapCmd, ctapData)
 		resultCh <- result{status, resp}
 	}()
 
