@@ -149,10 +149,7 @@ func (h *Handler) MakeCredential(ctx context.Context, req *MakeCredentialRequest
 
 	authDataBytes := authData.Marshal()
 
-	// Build response using self-attestation ("none" format): no attestation
-	// certificate or signature, just the authenticator data. Avoids relying
-	// parties that strictly validate attestation certificate fields (e.g.
-	// requiring a Subject Country code) rejecting our self-signed cert.
+	// The "none" format carries an empty statement, with no certificate or signature.
 	resp := &MakeCredentialResponse{
 		Fmt:      "none",
 		AuthData: authDataBytes,
@@ -292,10 +289,7 @@ func (h *Handler) MakeCredentialDirect(ctx context.Context, params *MakeCredenti
 
 	authDataBytes := authData.Marshal()
 
-	// Build attestation object (CBOR-encoded) using self-attestation ("none"
-	// format): no attestation certificate or signature. Avoids relying
-	// parties that strictly validate attestation certificate fields (e.g.
-	// requiring a Subject Country code) rejecting our self-signed cert.
+	// Use the same "none" format for the WebAuthn attestation object.
 	attObj := map[string]interface{}{
 		"fmt":      "none",
 		"authData": authDataBytes,

@@ -116,7 +116,8 @@ func (up *UserPresence) promptFingerprint(req *request, prompt string) {
 	// output (in addition to logging it) so the failure notification can
 	// include fprintd-verify's own error message.
 	fprintCmd.Stdout = io.MultiWriter(os.Stderr, &output)
-	fprintCmd.Stderr = io.MultiWriter(os.Stderr, &output)
+	// Give os/exec the same writer so it serializes access to the buffer.
+	fprintCmd.Stderr = fprintCmd.Stdout
 
 	err := fprintCmd.Run()
 	if err != nil {
@@ -154,6 +155,7 @@ func notify(timeoutMs, body string) {
 	notifyCmd := exec.Command("notify-send", "-u", "critical", "-t", timeoutMs, "TPM-FIDO", body)
 	if err := notifyCmd.Start(); err != nil {
 		log.Printf("userpresence: notify-send failed to start: %v", err)
-		// Continue anyway - fingerprint verification is the important part
+		return
 	}
+	go notifyCmd.Wait() // Reap the child without blocking verification.
 }

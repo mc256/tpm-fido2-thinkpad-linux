@@ -71,6 +71,7 @@ func Load(homeDir string) Config {
 			if isValidFinger(value) {
 				cfg.Finger = value
 			} else {
+				cfg.Finger = ""
 				log.Printf("config: %s: invalid FPRINTD_FINGER %q, using automatic selection", path, value)
 			}
 		default:
