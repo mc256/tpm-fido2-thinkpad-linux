@@ -152,18 +152,32 @@ func runDaemonHeadless(ctap2Handler *ctap2.Handler) {
 	log.Printf("Daemon stopped")
 }
 
+// Device selection is updated only on the tray event loop. Remember whether
+// the device was stopped automatically so an event cannot undo a manual stop.
+type switchState struct {
+	autoSwitchOn, yubiKeyPresent, lidClosed bool
+	stoppedByAuto                           bool
+}
+
+func (s *switchState) shouldRun(running bool) bool {
+	if (s.autoSwitchOn && s.yubiKeyPresent) || s.lidClosed {
+		s.stoppedByAuto = s.stoppedByAuto || running
+		return false
+	}
+	start := s.stoppedByAuto
+	s.stoppedByAuto = false
+	return running || start
+}
+
 // runDaemonWithTray runs the virtual FIDO2 device with a system tray icon.
 // The tray event loop runs on the main goroutine; the uhid device runs in
 // a background goroutine and can be toggled on/off from the tray menu.
 func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 	var (
-		mu             sync.Mutex
-		dev            *fidohid.Device
-		devCancel      context.CancelFunc
-		autoSwitchOn   = *autoSwitch
-		stoppedByAuto  bool // true if auto-switch disabled the device
-		yubiKeyPresent bool
-		lidClosed      bool
+		mu        sync.Mutex
+		devDone   chan struct{}
+		devCancel context.CancelFunc
+		state     = switchState{autoSwitchOn: *autoSwitch}
 	)
 
 	// startDevice creates and runs the virtual HID device in a goroutine.
@@ -171,7 +185,7 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 		mu.Lock()
 		defer mu.Unlock()
 
-		if dev != nil {
+		if devCancel != nil {
 			return // already running
 		}
 
@@ -182,10 +196,11 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 		}
 
 		ctx, c := context.WithCancel(context.Background())
-		dev = d
+		devDone = make(chan struct{})
 		devCancel = c
 
 		go func() {
+			defer close(devDone)
 			log.Printf("Virtual FIDO2 HID device started")
 			if err := d.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Device error: %v", err)
@@ -202,11 +217,10 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 
 		if devCancel != nil {
 			devCancel()
+			// Run owns the device. Let it finish opening and close exactly
+			// once, even if a lid event arrives immediately on startup.
+			<-devDone
 			devCancel = nil
-		}
-		if dev != nil {
-			dev.Close()
-			dev = nil
 		}
 	}
 
@@ -229,44 +243,30 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 	// Declare t first so closures can reference it.
 	var t *tray.Tray
 
-	// reconcile applies the automatic rules: the virtual device is stopped
-	// while a YubiKey is present (if auto-switch is on) or the lid is closed,
-	// and restarted once no rule applies -- but only if a rule stopped it, so
-	// a manual disable from the tray is never overridden.
+	// Monitor callbacks run on the tray event loop alongside manual toggles.
+	// Decide and apply each transition before handling another event.
 	reconcile := func(reason string) {
 		mu.Lock()
-		blocked := (autoSwitchOn && yubiKeyPresent) || lidClosed
-		running := dev != nil
-		var start, stop bool
-		if blocked && running {
-			stoppedByAuto, stop = true, true
-		} else if !blocked && stoppedByAuto {
-			stoppedByAuto, start = false, true
-		}
+		running := devCancel != nil
 		mu.Unlock()
-
-		if stop {
-			log.Printf("%s, auto-disabling virtual device", reason)
-			stopDevice()
-			t.SetActive(false)
-		} else if start {
-			log.Printf("%s, auto-enabling virtual device", reason)
-			startDevice()
-			t.SetActive(true)
+		if enabled := state.shouldRun(running); enabled != running {
+			log.Printf("%s, setting virtual device active=%v", reason, enabled)
+			if enabled {
+				startDevice()
+			} else {
+				stopDevice()
+			}
+			t.SetActive(enabled)
 		}
 	}
 
 	t = tray.New(
 		func() { // onEnable
-			mu.Lock()
-			stoppedByAuto = false
-			mu.Unlock()
+			state.stoppedByAuto = false
 			startDevice()
 		},
 		func() { // onDisable
-			mu.Lock()
-			stoppedByAuto = false
-			mu.Unlock()
+			state.stoppedByAuto = false
 			stopDevice()
 		},
 		func() { // onQuit
@@ -274,31 +274,29 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 			stopDevice()
 		},
 		func(enabled bool) { // onAutoSwitchChanged
-			mu.Lock()
-			autoSwitchOn = enabled
-			mu.Unlock()
+			state.autoSwitchOn = enabled
 			reconcile(fmt.Sprintf("auto-switch set to %v", enabled))
 		},
 	)
-	t.SetAutoSwitch(autoSwitchOn)
+	t.SetAutoSwitch(state.autoSwitchOn)
 
 	// Start the USB monitor for YubiKey detection
 	mon := &usbmon.Monitor{
 		VendorID: "1050", // Yubico
 		Interval: 2 * time.Second,
 		OnInsert: func(product string) {
-			mu.Lock()
-			yubiKeyPresent = true
-			mu.Unlock()
-			t.SetYubiKeyDetected(true, product)
-			reconcile("YubiKey inserted")
+			t.Dispatch(monCtx, func() {
+				state.yubiKeyPresent = true
+				t.SetYubiKeyDetected(true, product)
+				reconcile("YubiKey inserted")
+			})
 		},
 		OnRemove: func() {
-			mu.Lock()
-			yubiKeyPresent = false
-			mu.Unlock()
-			t.SetYubiKeyDetected(false, "")
-			reconcile("YubiKey removed")
+			t.Dispatch(monCtx, func() {
+				state.yubiKeyPresent = false
+				t.SetYubiKeyDetected(false, "")
+				reconcile("YubiKey removed")
+			})
 		},
 	}
 
@@ -311,20 +309,16 @@ func runDaemonWithTray(ctap2Handler *ctap2.Handler) {
 		lid := &lidmon.Monitor{
 			Interval: 2 * time.Second,
 			OnChange: func(closed bool) {
-				mu.Lock()
-				lidClosed = closed
-				mu.Unlock()
-				if closed {
-					reconcile("lid closed")
-				} else {
-					reconcile("lid opened")
-				}
+				t.Dispatch(monCtx, func() {
+					state.lidClosed = closed
+					reconcile(fmt.Sprintf("lid closed=%v", closed))
+				})
 			},
 		}
 		go lid.Run(monCtx)
 	}
 
-	log.Printf("Starting system tray icon (auto-switch=%v)", autoSwitchOn)
+	log.Printf("Starting system tray icon (auto-switch=%v)", state.autoSwitchOn)
 	t.Run()
 	log.Printf("Daemon stopped")
 }
