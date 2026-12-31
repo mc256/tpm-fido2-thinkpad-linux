@@ -77,3 +77,18 @@ release files into one directory and verify them with
 `sha256sum --check "tpm-fido_${tag#v}_amd64.deb.sha256"`. If a transient
 failure interrupts publication, check for an existing release before rerunning
 the failed job.
+
+If the upload succeeded but the publishing job cannot be retried, use a
+checkout with the annotated tag and this repository as `origin`. Confirm
+the run's tag and commit match `git rev-parse "$tag^{}"`, and verify there
+is no existing release or draft. Reuse the tested artifact.
+
+```bash
+# Set run_id to the numeric ID from the tag workflow URL.
+dir=$(mktemp -d)
+package="tpm-fido_${tag#v}_amd64.deb"
+gh run download "$run_id" --name "tpm-fido-$tag-ubuntu-24.04-amd64" --dir "$dir" &&
+  (cd "$dir" && sha256sum --check "$package.sha256") &&
+  gh release create "$tag" "$dir/$package" "$dir/$package.sha256" \
+    --verify-tag --notes-from-tag --title "tpm-fido $tag"
+```

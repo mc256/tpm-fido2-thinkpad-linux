@@ -63,15 +63,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      # gh reads the annotation from the local tag and infers the repo from origin.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tpm-fido-${{ github.ref_name }}-ubuntu-24.04-amd64
+          path: dist
       - name: Publish the tested files on GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           package="tpm-fido_${GITHUB_REF_NAME#v}_amd64.deb"
-          sha256sum --check "$package.sha256"
-          gh release create "$GITHUB_REF_NAME" "$package" "$package.sha256" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag \
+          (cd dist && sha256sum --check "$package.sha256")
+          gh release create "$GITHUB_REF_NAME" "dist/$package" "dist/$package.sha256" \
+            --verify-tag --notes-from-tag \
             --title "tpm-fido $GITHUB_REF_NAME"
