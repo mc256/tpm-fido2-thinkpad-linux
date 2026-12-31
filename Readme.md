@@ -10,6 +10,10 @@ The daemon creates a virtual FIDO2 HID device via `/dev/uhid` that browsers disc
   - Fingerprint reader: Synaptics 06cb:00f9 (via fprintd)
   - TPM: AMD TPM 2.0 (`/dev/tpmrm0`)
   - OS: Ubuntu 24.04+, Linux 6.14
+- **Lenovo ThinkPad T14s Gen 6** (AMD)
+  - Fingerprint reader: Goodix 27c6:6594 (via fprintd)
+  - TPM: Nuvoton TPM 2.0 (`/dev/tpmrm0`)
+  - OS: Linux Mint 27, Linux 7.0
 
 Other laptops with a TPM 2.0 and an fprintd-compatible fingerprint reader should work as well.
 
