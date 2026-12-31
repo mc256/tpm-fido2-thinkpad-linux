@@ -26,17 +26,25 @@ import (
 	"github.com/psanford/tpm-fido/webauthn"
 )
 
+// Set by the release build. Reading it must not require a TPM or a desktop.
+var version = "dev"
+
 var (
-	backend    = flag.String("backend", "tpm", "Backend to use: tpm or memory")
-	device     = flag.String("device", "/dev/tpmrm0", "TPM device path")
-	mode       = flag.String("mode", "native", "Operating mode: native (Chrome extension) or daemon (virtual HID device)")
-	showTray   = flag.Bool("tray", false, "Show system tray icon for toggling the virtual device (daemon mode only)")
-	autoSwitch = flag.Bool("auto-switch", true, "Automatically disable virtual key when a YubiKey is plugged in (tray mode only)")
-	lidSwitch  = flag.Bool("lid-switch", true, "Automatically disable virtual key while the laptop lid is closed, since the fingerprint reader is unreachable (tray mode only)")
+	showVersion = flag.Bool("version", false, "Print the version and exit")
+	backend     = flag.String("backend", "tpm", "Backend to use: tpm or memory")
+	device      = flag.String("device", "/dev/tpmrm0", "TPM device path")
+	mode        = flag.String("mode", "native", "Operating mode: native (Chrome extension) or daemon (virtual HID device)")
+	showTray    = flag.Bool("tray", false, "Show system tray icon for toggling the virtual device (daemon mode only)")
+	autoSwitch  = flag.Bool("auto-switch", true, "Automatically disable virtual key when a YubiKey is plugged in (tray mode only)")
+	lidSwitch   = flag.Bool("lid-switch", true, "Automatically disable virtual key while the laptop lid is closed, since the fingerprint reader is unreachable (tray mode only)")
 )
 
 func main() {
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("tpm-fido", version)
+		return
+	}
 
 	// Set up logging to stderr (Native Messaging uses stdout for communication)
 	log.SetOutput(os.Stderr)
