@@ -49,8 +49,8 @@ i386 tests, cross-compiles for ARM and verifies the udev rules.
 
 For hardware QA, use a test account and a spare login method. Install the
 package using the [Ubuntu instructions](../Readme.md#ubuntu-2404-on-amd64).
-Register and sign in with a test passkey, then check that rejecting a touch
-fails the request. Close and reopen the lid, repeat with a YubiKey inserted,
+Register and sign in with a test passkey, then check that three scans with an
+unenrolled finger fail the request and leave a single notification. Close and reopen the lid, repeat with a YubiKey inserted,
 and verify that a manually disabled key stays off. Record which checks ran
 and the hardware used.
 
