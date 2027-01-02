@@ -6,9 +6,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log"
-	"time"
-	"sync"
 	"math/big"
+	"sync"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/psanford/tpm-fido/userpresence"
@@ -45,12 +45,12 @@ type GetAssertionResult struct {
 
 // Common errors for Native Messaging
 var (
-	ErrCredentialExcluded  = errors.New("credential already registered")
-	ErrNoCredentials       = errors.New("no credentials found")
-	ErrUserDenied          = errors.New("user denied the request")
-	ErrTimeout             = errors.New("operation timed out")
+	ErrCredentialExcluded   = errors.New("credential already registered")
+	ErrNoCredentials        = errors.New("no credentials found")
+	ErrUserDenied           = errors.New("user denied the request")
+	ErrTimeout              = errors.New("operation timed out")
 	ErrUnsupportedAlgorithm = errors.New("unsupported algorithm")
-	ErrInvalidParameter    = errors.New("invalid parameter")
+	ErrInvalidParameter     = errors.New("invalid parameter")
 )
 
 // Handler handles CTAP2 commands
@@ -87,15 +87,21 @@ type assertionState struct {
 // response, as CTAP 2.1 requires.
 const assertionStateTTL = 30 * time.Second
 
-func (h *Handler) clearAssertionState(channelID uint32) {
+// ResetChannel discards any pending assertion when its transport resets.
+func (h *Handler) ResetChannel(channelID uint32) {
 	h.assertionMu.Lock()
 	defer h.assertionMu.Unlock()
 	delete(h.assertionStates, channelID)
 }
 
-func (h *Handler) storeAssertionState(channelID uint32, state *assertionState) {
+func (h *Handler) storeAssertionState(ctx context.Context, channelID uint32, state *assertionState) {
 	h.assertionMu.Lock()
 	defer h.assertionMu.Unlock()
+
+	// A cancelled command must not repopulate state after a channel reset.
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Drop what abandoned channels left behind.
 	for id, other := range h.assertionStates {
@@ -108,23 +114,19 @@ func (h *Handler) storeAssertionState(channelID uint32, state *assertionState) {
 	h.assertionStates[channelID] = state
 }
 
-// nextAssertion advances the channel's state and returns a copy of it, or false
-// if there is no further credential.
-func (h *Handler) nextAssertion(channelID uint32) (assertionState, bool) {
+// nextAssertion takes the pending state. A successful response may put it
+// back if there are more accounts. A failure ends the sequence.
+func (h *Handler) nextAssertion(channelID uint32) (*assertionState, bool) {
 	h.assertionMu.Lock()
 	defer h.assertionMu.Unlock()
 
-	state, ok := h.assertionStates[channelID]
-	if !ok {
-		return assertionState{}, false
+	state := h.assertionStates[channelID]
+	delete(h.assertionStates, channelID)
+	if state == nil || time.Now().After(state.expires) {
+		return nil, false
 	}
 	state.currentIndex++
-	if state.currentIndex >= len(state.credentials) || time.Now().After(state.expires) {
-		delete(h.assertionStates, channelID)
-		return assertionState{}, false
-	}
-	state.expires = time.Now().Add(assertionStateTTL)
-	return *state, true
+	return state, state.currentIndex < len(state.credentials)
 }
 
 // NewHandler creates a new CTAP2 command handler
@@ -168,6 +170,14 @@ func (h *Handler) AAGUID() [16]byte {
 func (h *Handler) HandleCommand(ctx context.Context, channelID uint32, cmd byte, data []byte) (status byte, response []byte) {
 	log.Printf("CTAP2: Received command 0x%02x, data len=%d", cmd, len(data))
 
+	if ctx.Err() != nil {
+		return StatusKeepaliveCancel, nil
+	}
+	// Only GetNextAssertion can continue an existing sequence. A malformed
+	// command on this channel must invalidate it too.
+	if cmd != CmdGetNextAssertion {
+		h.ResetChannel(channelID)
+	}
 	switch cmd {
 	case CmdGetInfo:
 		return h.handleGetInfo(ctx)
@@ -220,10 +230,14 @@ func (h *Handler) handleGetAssertion(ctx context.Context, channelID uint32, data
 	req, err := parseGetAssertionRequest(data)
 	if err != nil {
 		log.Printf("CTAP2 GetAssertion: CBOR decode error: %s", err)
+		var typeErr *cbor.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return StatusCBORUnexpectedType, nil
+		}
 		return StatusInvalidCBOR, nil
 	}
 
-	return h.GetAssertion(ctx, channelID, req)
+	return h.getAssertion(ctx, channelID, req)
 }
 
 // handleClientPIN handles authenticatorClientPIN (0x06)
@@ -288,5 +302,9 @@ func (h *Handler) handleGetNextAssertion(ctx context.Context, channelID uint32) 
 	log.Printf("CTAP2 GetNextAssertion: Returning credential %d of %d for RP=%s", state.currentIndex+1, len(state.credentials), cred.RPID)
 
 	// Build the assertion response for this credential
-	return h.buildAssertionResponse(ctx, cred, state.rpIDHash, state.clientDataHash, state.extensionsInput, len(state.credentials), false, state.userPresent)
+	status, response := h.buildAssertionResponse(ctx, cred, state.rpIDHash, state.clientDataHash, state.extensionsInput, len(state.credentials), false, state.userPresent)
+	if status == StatusSuccess && state.currentIndex+1 < len(state.credentials) {
+		h.storeAssertionState(ctx, channelID, state)
+	}
+	return status, response
 }

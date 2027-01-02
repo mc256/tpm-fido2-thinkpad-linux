@@ -119,6 +119,9 @@ func TestGetAssertionUserPresence(t *testing.T) {
 				Options:   options(tc.options),
 			})
 			resp := decodeAssertion(t, status, data)
+			if resp.User != nil {
+				t.Errorf("allow-list assertion returned user details")
+			}
 			if got := scans(); got != tc.wantScans {
 				t.Errorf("got %d scans, want %d", got, tc.wantScans)
 			}
@@ -153,25 +156,29 @@ func TestGetAssertionNoHmacSecretWithoutUserPresence(t *testing.T) {
 	}
 }
 
-// Without an allow list the response describes the stored account, including
-// through GetNextAssertion.
-func TestDiscoverableAssertionWithoutUserPresence(t *testing.T) {
+func TestSilentPreflightRequiresKnownCredentialIDs(t *testing.T) {
 	h, _, scans := newAssertionTest(t)
-	status, data := getAssertion(t, h, &GetAssertionRequest{Options: options(map[string]bool{"up": false})})
-	first := decodeAssertion(t, status, data)
-	status, data = h.HandleCommand(t.Context(), testChannel, CmdGetNextAssertion, nil)
-	second := decodeAssertion(t, status, data)
-
-	for _, resp := range []GetAssertionResponse{first, second} {
-		if resp.AuthData[32] != 0 {
-			t.Errorf("got flags 0x%02x", resp.AuthData[32])
+	for _, uv := range []map[string]bool{{"up": false}, {"up": false, "uv": false}} {
+		status, data := getAssertion(t, h, &GetAssertionRequest{Options: options(uv)})
+		if status != StatusUnsupportedOption || data != nil || scans() != 0 {
+			t.Errorf("got status 0x%02x, %d bytes, %d scans", status, len(data), scans())
 		}
-		if resp.User == nil || len(resp.User.ID) == 0 || resp.User.Name != "" || resp.User.DisplayName != "" {
-			t.Errorf("got user %+v, want only an ID", resp.User)
+		if status, _ := h.HandleCommand(t.Context(), testChannel, CmdGetNextAssertion, nil); status != StatusNotAllowed {
+			t.Errorf("unexpected continuation: 0x%02x", status)
 		}
 	}
-	if scans() != 0 {
-		t.Errorf("got %d scans", scans())
+}
+
+func TestDiscoverableAssertionWithUV(t *testing.T) {
+	h, _, scans := newAssertionTest(t)
+	status, data := getAssertion(t, h, &GetAssertionRequest{Options: options(map[string]bool{"up": false, "uv": true})})
+	first := decodeAssertion(t, status, data)
+	if first.AuthData[32] != FlagUserPresent|FlagUserVerified || first.NumberOfCredentials != 2 {
+		t.Fatalf("unexpected verified assertion: flags=%x count=%d", first.AuthData[32], first.NumberOfCredentials)
+	}
+	getNextVerified(t, h)
+	if scans() != 1 {
+		t.Errorf("got %d scans, want one", scans())
 	}
 }
 
@@ -217,7 +224,7 @@ func getNextVerified(t *testing.T, h *Handler) {
 
 func TestNextAssertionIsBoundToItsChannel(t *testing.T) {
 	const otherChannel = testChannel + 1
-	h, _, _ := newAssertionTest(t)
+	h, id, _ := newAssertionTest(t)
 	status, data := getAssertion(t, h, &GetAssertionRequest{})
 	decodeAssertion(t, status, data)
 
@@ -229,6 +236,7 @@ func TestNextAssertionIsBoundToItsChannel(t *testing.T) {
 	hash := sha256.Sum256([]byte("other"))
 	silent, err := cbor.Marshal(&GetAssertionRequest{
 		RPID: testRP, ClientDataHash: hash[:], Options: options(map[string]bool{"up": false}),
+		AllowList: []PublicKeyCredentialDescriptor{{Type: CredentialTypePublicKey, ID: id}},
 	})
 	if err != nil {
 		t.Fatal(err)

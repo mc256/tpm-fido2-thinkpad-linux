@@ -87,6 +87,7 @@ const (
 // CommandHandler processes CTAP2 commands. Implemented by ctap2.Handler.
 type CommandHandler interface {
 	HandleCommand(ctx context.Context, channelID uint32, cmd byte, data []byte) (status byte, response []byte)
+	ResetChannel(channelID uint32)
 }
 
 // channel tracks per-channel CTAPHID transaction state
@@ -120,7 +121,7 @@ func New(name string, handler CommandHandler) (*Device, error) {
 	}
 
 	// Appear as a USB FIDO2 device
-	dev.Data.Bus = 0x03       // BUS_USB
+	dev.Data.Bus = 0x03         // BUS_USB
 	dev.Data.VendorID = 0x1209  // pid.codes open-source VID
 	dev.Data.ProductID = 0xF1D0 // FIDO-themed PID
 
@@ -175,10 +176,11 @@ func (d *Device) Run(ctx context.Context) error {
 func (d *Device) Close() error {
 	// Cancel all in-progress operations
 	d.mu.Lock()
-	for _, ch := range d.channels {
+	for cid, ch := range d.channels {
 		if ch.cancelFunc != nil {
 			ch.cancelFunc()
 		}
+		d.handler.ResetChannel(cid)
 	}
 	d.channels = make(map[uint32]*channel)
 	d.mu.Unlock()
@@ -244,6 +246,7 @@ func (d *Device) handleInitPacket(cid uint32, cmd byte, bcnt uint16, payload []b
 		if ch, ok := d.channels[cid]; ok && ch.cancelFunc != nil {
 			ch.cancelFunc()
 		}
+		d.handler.ResetChannel(cid)
 		d.mu.Unlock()
 		return
 	}
@@ -259,13 +262,18 @@ func (d *Device) handleInitPacket(cid uint32, cmd byte, bcnt uint16, payload []b
 	msgData := make([]byte, 0, bcnt)
 	msgData = append(msgData, payload[:dataLen]...)
 
-	d.channels[cid] = &channel{
+	ch := &channel{
 		cmd:      cmd,
 		totalLen: bcnt,
 		data:     msgData,
 		seqNum:   0,
 		lastSeen: time.Now(),
 	}
+	// A single-packet message expects no continuation packets.
+	if uint16(len(msgData)) == bcnt {
+		ch.totalLen = 0
+	}
+	d.channels[cid] = ch
 	d.mu.Unlock()
 
 	// If the full message fits in one packet, dispatch immediately
@@ -334,6 +342,7 @@ func (d *Device) handleInit(cid uint32, nonce []byte) {
 	}
 
 	d.mu.Lock()
+	d.handler.ResetChannel(newCID)
 	d.channels[newCID] = &channel{lastSeen: time.Now()}
 	d.mu.Unlock()
 
@@ -355,8 +364,25 @@ func (d *Device) handleInit(cid uint32, nonce []byte) {
 func (d *Device) dispatchCommand(cid uint32, cmd byte, data []byte) {
 	switch cmd {
 	case cmdCBOR:
-		// CBOR commands may block (fingerprint), run in goroutine
-		go d.handleCBOR(cid, data)
+		// Register cancellation before accepting another packet. An older
+		// worker must never clear a newer transaction's cancel function.
+		d.mu.Lock()
+		ch := d.channels[cid]
+		if ch == nil {
+			d.mu.Unlock()
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), channelTimeout)
+		ch.cancelFunc = cancel
+		d.mu.Unlock()
+		go func() {
+			defer cancel()
+			d.handleCBOR(ctx, cid, data)
+			d.mu.Lock()
+			ch.cancelFunc = nil
+			ch.lastSeen = time.Now()
+			d.mu.Unlock()
+		}()
 	case cmdPing:
 		d.sendResponse(cid, cmdPing, data)
 	case cmdMsg:
@@ -369,8 +395,9 @@ func (d *Device) dispatchCommand(cid uint32, cmd byte, data []byte) {
 }
 
 // handleCBOR dispatches a CTAP2 CBOR command and sends keepalives while waiting.
-func (d *Device) handleCBOR(cid uint32, data []byte) {
+func (d *Device) handleCBOR(ctx context.Context, cid uint32, data []byte) {
 	if len(data) < 1 {
+		d.handler.ResetChannel(cid)
 		d.sendError(cid, errInvalidLen)
 		return
 	}
@@ -379,18 +406,6 @@ func (d *Device) handleCBOR(cid uint32, data []byte) {
 	ctapData := data[1:]
 
 	log.Printf("fidohid: CBOR cmd=0x%02x datalen=%d", ctapCmd, len(ctapData))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Store cancel so CTAPHID_CANCEL can abort the operation
-	d.mu.Lock()
-	if ch, ok := d.channels[cid]; ok {
-		ch.cancelFunc = cancel
-	} else {
-		d.channels[cid] = &channel{cancelFunc: cancel, lastSeen: time.Now()}
-	}
-	d.mu.Unlock()
 
 	// Run HandleCommand in a goroutine; send keepalives while it blocks
 	type result struct {
@@ -410,28 +425,21 @@ func (d *Device) handleCBOR(cid uint32, data []byte) {
 	for {
 		select {
 		case r := <-resultCh:
+			if ctx.Err() != nil {
+				return
+			}
 			// CTAPHID_CBOR response: [status_byte][cbor_data...]
 			resp := make([]byte, 1+len(r.resp))
 			resp[0] = r.status
 			copy(resp[1:], r.resp)
 			d.sendResponse(cid, cmdCBOR, resp)
 
-			d.mu.Lock()
-			if ch, ok := d.channels[cid]; ok {
-				ch.cancelFunc = nil
-			}
-			d.mu.Unlock()
 			return
 
 		case <-ticker.C:
 			d.sendKeepalive(cid, keepaliveProcessing)
 
 		case <-ctx.Done():
-			d.mu.Lock()
-			if ch, ok := d.channels[cid]; ok {
-				ch.cancelFunc = nil
-			}
-			d.mu.Unlock()
 			return
 		}
 	}
@@ -523,6 +531,7 @@ func (d *Device) cleanupChannels(ctx context.Context) {
 					if ch.cancelFunc != nil {
 						ch.cancelFunc()
 					}
+					d.handler.ResetChannel(cid)
 					delete(d.channels, cid)
 				}
 			}

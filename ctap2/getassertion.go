@@ -11,10 +11,12 @@ import (
 
 // GetAssertion handles the authenticatorGetAssertion command
 func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAssertionRequest) (byte, []byte) {
-	log.Printf("CTAP2 GetAssertion: RPID=%s, allowList=%d credentials", req.RPID, len(req.AllowList))
+	h.ResetChannel(channelID)
+	return h.getAssertion(ctx, channelID, req)
+}
 
-	// Clear any previous assertion state
-	h.clearAssertionState(channelID)
+func (h *Handler) getAssertion(ctx context.Context, channelID uint32, req *GetAssertionRequest) (byte, []byte) {
+	log.Printf("CTAP2 GetAssertion: RPID=%s, allowList=%d credentials", req.RPID, len(req.AllowList))
 
 	// Validate clientDataHash
 	if len(req.ClientDataHash) != 32 {
@@ -40,6 +42,12 @@ func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAs
 		return StatusUnsupportedOption, nil
 	}
 
+	// A silent preflight may only check credential IDs already known to
+	// the caller. Never enumerate resident accounts without verification.
+	if !userPresent && len(req.AllowList) == 0 {
+		return StatusUnsupportedOption, nil
+	}
+
 	// Compute rpIdHash
 	rpIDHash := HashRPID(req.RPID)
 
@@ -52,6 +60,9 @@ func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAs
 		// Find a valid credential from the allowList by checking if we can sign with it
 		for i := range req.AllowList {
 			cred := &req.AllowList[i]
+			if cred.Type != CredentialTypePublicKey || len(cred.ID) == 0 {
+				continue
+			}
 			// Try to sign with a dummy hash to check if credential is valid
 			dummyHash := sha256.Sum256([]byte("credential-check"))
 			_, err := h.signer.SignASN1(cred.ID, rpIDHash[:], dummyHash[:])
@@ -90,7 +101,7 @@ func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAs
 			if err == nil {
 				validCredentials = append(validCredentials, cred)
 			} else {
-				log.Printf("CTAP2 GetAssertion: Stored credential no longer valid (TPM key deleted?), user=%s", cred.UserName)
+				log.Printf("CTAP2 GetAssertion: Stored credential no longer valid")
 			}
 		}
 
@@ -116,10 +127,10 @@ func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAs
 		return h.buildNonResidentAssertionResponse(ctx, matchedFromAllowList, rpIDHash, req.ClientDataHash, req.Extensions, userPresent)
 	}
 
-	// Resident credential path
-	// Store state for GetNextAssertion if multiple credentials
-	if len(matchedCredentials) > 1 {
-		h.storeAssertionState(channelID, &assertionState{
+	// Only a successful first response may be followed by GetNextAssertion.
+	status, response := h.buildAssertionResponse(ctx, matchedCredentials[0], rpIDHash, req.ClientDataHash, req.Extensions, len(matchedCredentials), true, userPresent)
+	if status == StatusSuccess && len(matchedCredentials) > 1 {
+		h.storeAssertionState(ctx, channelID, &assertionState{
 			credentials:     matchedCredentials,
 			currentIndex:    0,
 			rpIDHash:        rpIDHash,
@@ -129,8 +140,7 @@ func (h *Handler) GetAssertion(ctx context.Context, channelID uint32, req *GetAs
 		})
 	}
 
-	// Return the first credential
-	return h.buildAssertionResponse(ctx, matchedCredentials[0], rpIDHash, req.ClientDataHash, req.Extensions, len(matchedCredentials), true, userPresent)
+	return status, response
 }
 
 // confirmAssertion waits for the user's fingerprint and returns the CTAP status.
@@ -177,7 +187,6 @@ func assertionFlags(userPresent bool) byte {
 func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *PublicKeyCredentialDescriptor, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}, userPresent bool) (byte, []byte) {
 	// Process hmac-secret extension if present
 	var extensionsOutput []byte
-	log.Printf("CTAP2 GetAssertion: Extensions=%+v", extensions)
 	if extensions != nil {
 		for k, v := range extensions {
 			log.Printf("CTAP2 GetAssertion: Extension key=%q, value type=%T", k, v)
@@ -244,9 +253,6 @@ func (h *Handler) buildNonResidentAssertionResponse(ctx context.Context, cred *P
 func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMetadata, rpIDHash [32]byte, clientDataHash []byte, extensions map[string]interface{}, totalCredentials int, isFirstResponse, userPresent bool) (byte, []byte) {
 	// Process hmac-secret extension if present
 	var extensionsOutput []byte
-	if isFirstResponse {
-		log.Printf("CTAP2 GetAssertion: Extensions=%+v", extensions)
-	}
 	if extensions != nil {
 		if isFirstResponse {
 			for k, v := range extensions {
@@ -254,7 +260,7 @@ func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMe
 			}
 		}
 		if hmacSecretInput, ok := extensions["hmac-secret"]; ok {
-			log.Printf("CTAP2 GetAssertion: Processing hmac-secret extension for credential user=%s", cred.UserName)
+			log.Printf("CTAP2 GetAssertion: Processing hmac-secret extension")
 			hmacOutput, err := h.processHmacSecret(cred.CredentialID, hmacSecretInput)
 			if err != nil {
 				log.Printf("CTAP2 GetAssertion: hmac-secret error: %s", err)
@@ -322,7 +328,7 @@ func (h *Handler) buildAssertionResponse(ctx context.Context, cred *CredentialMe
 		return StatusOther, nil
 	}
 
-	log.Printf("CTAP2 GetAssertion: Success (resident, user=%s), response=%d bytes", cred.UserName, len(encoded))
+	log.Printf("CTAP2 GetAssertion: Success (resident), response=%d bytes", len(encoded))
 	return StatusSuccess, encoded
 }
 
@@ -339,7 +345,7 @@ func parseGetAssertionRequest(data []byte) (*GetAssertionRequest, error) {
 type GetAssertionParams struct {
 	ClientDataHash   []byte
 	RPID             string
-	AllowCredentials [][]byte // List of credential IDs to allow (empty for discoverable)
+	AllowCredentials [][]byte    // List of credential IDs to allow (empty for discoverable)
 	HmacSecretInput  interface{} // Raw hmac-secret input (for ECDH flow during authentication)
 }
 
