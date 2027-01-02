@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -15,6 +16,10 @@ import (
 
 const touchSensorPrompt = "Touch fingerprint sensor to confirm."
 
+// maxAttempts is how many non-matching scans are allowed before a request
+// fails. Failing right away makes browsers resend the request immediately.
+const maxAttempts = 3
+
 // UserPresence handles user presence confirmation via fingerprint reader
 type UserPresence struct {
 	mu            sync.Mutex
@@ -23,6 +28,15 @@ type UserPresence struct {
 	// finger is the fprintd finger name to pass via `fprintd-verify -f`.
 	// Empty means let fprintd pick automatically (original behavior).
 	finger string
+
+	// promptMu is held by a prompt goroutine until its last notification is
+	// out, which can be after activeRequest was cleared. It guards
+	// notificationID and keeps one request's notifications from overwriting
+	// the next one's.
+	promptMu sync.Mutex
+	// notificationID identifies the last notification, so that later ones
+	// replace it.
+	notificationID string
 }
 
 type request struct {
@@ -96,19 +110,66 @@ func (up *UserPresence) promptFingerprint(req *request, prompt string) {
 		up.mu.Unlock()
 	}
 
+	up.promptMu.Lock()
+	defer up.promptMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), req.timeout)
 	defer cancel()
 
 	log.Printf("userpresence: prompt=%s", prompt)
 
-	// Send notification to user (non-blocking)
-	notify("30000", prompt+"\n\n"+touchSensorPrompt)
+	message := prompt + "\n\n" + touchSensorPrompt
+	up.notifyPrompt(message)
 
-	// Run fprintd-verify with context timeout
+	failure, err := up.verifyWithRetries(ctx, message)
+
+	// Deliver the result before the final notification: a slow notification
+	// daemon must not make the caller time out after a successful scan.
+	sendResult(Result{OK: err == nil, Error: err})
+
+	if err != nil {
+		up.notify("Fingerprint verification failed: "+failure, "-u", "normal", "-t", "10000")
+	} else {
+		up.notify("Fingerprint verified.", "-u", "normal", "-t", "2000", "-e")
+	}
+}
+
+// verifyWithRetries scans until a finger matches, allowing maxAttempts
+// non-matching scans. On failure it also returns the reason to show the user.
+func (up *UserPresence) verifyWithRetries(ctx context.Context, message string) (string, error) {
 	var args []string
 	if up.finger != "" {
 		args = []string{"-f", up.finger}
 	}
+
+	for attempt := 1; ; attempt++ {
+		output, err := verifyFingerprint(ctx, args)
+		if err == nil {
+			log.Printf("userpresence: fingerprint verified successfully")
+			return "", nil
+		}
+		log.Printf("userpresence: fprintd-verify failed: %v", err)
+
+		if ctx.Err() == context.DeadlineExceeded {
+			return "timed out waiting for touch.", errors.New("fingerprint verification timed out")
+		}
+
+		// Only a non-matching finger is worth another attempt. Other errors,
+		// such as a missing enrollment, would just fail again.
+		if !strings.Contains(output, "verify-no-match") {
+			return lastLine(output, err), err
+		}
+
+		if attempt == maxAttempts {
+			return fmt.Sprintf("not recognized after %d attempts.", maxAttempts), err
+		}
+
+		up.notifyPrompt(fmt.Sprintf("%s\n\nNot recognized, try again (%d/%d).", message, attempt+1, maxAttempts))
+	}
+}
+
+// verifyFingerprint runs fprintd-verify once and returns its output.
+func verifyFingerprint(ctx context.Context, args []string) (string, error) {
 	log.Printf("userpresence: launching fprintd-verify %v", args)
 	fprintCmd := exec.CommandContext(ctx, "fprintd-verify", args...)
 	var output bytes.Buffer
@@ -120,21 +181,7 @@ func (up *UserPresence) promptFingerprint(req *request, prompt string) {
 	fprintCmd.Stderr = fprintCmd.Stdout
 
 	err := fprintCmd.Run()
-	if err != nil {
-		log.Printf("userpresence: fprintd-verify failed: %v", err)
-
-		if ctx.Err() == context.DeadlineExceeded {
-			notify("10000", "Fingerprint verification failed: timed out waiting for touch.")
-			sendResult(Result{OK: false, Error: errors.New("fingerprint verification timed out")})
-		} else {
-			notify("10000", "Fingerprint verification failed: "+lastLine(output.String(), err))
-			sendResult(Result{OK: false, Error: err})
-		}
-		return
-	}
-
-	log.Printf("userpresence: fingerprint verified successfully")
-	sendResult(Result{OK: true, Error: nil})
+	return output.String(), err
 }
 
 // lastLine returns the last non-empty line of fprintd-verify's captured
@@ -150,12 +197,34 @@ func lastLine(output string, err error) string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
-// notify shows a desktop notification (non-blocking).
-func notify(timeoutMs, body string) {
-	notifyCmd := exec.Command("notify-send", "-u", "critical", "-t", timeoutMs, "TPM-FIDO", body)
-	if err := notifyCmd.Start(); err != nil {
-		log.Printf("userpresence: notify-send failed to start: %v", err)
+// notifyPrompt asks for a scan. It is critical so that it stays visible.
+func (up *UserPresence) notifyPrompt(body string) {
+	up.notify(body, "-u", "critical", "-t", "30000")
+}
+
+// notify shows a desktop notification, replacing the previous one if any.
+// It waits briefly for notify-send to report the notification's ID.
+func (up *UserPresence) notify(body string, options ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	args := append([]string{"-p"}, options...)
+	if up.notificationID != "" {
+		args = append(args, "-r", up.notificationID)
+	}
+	args = append(args, "TPM-FIDO", body)
+
+	output, err := exec.CommandContext(ctx, "notify-send", args...).Output()
+	if err != nil {
+		var stderr []byte
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = bytes.TrimSpace(exitErr.Stderr)
+		}
+		log.Printf("userpresence: notify-send failed: %v: %s", err, stderr)
 		return
 	}
-	go notifyCmd.Wait() // Reap the child without blocking verification.
+	if id := strings.TrimSpace(string(output)); id != "" {
+		up.notificationID = id
+	}
 }

@@ -1,9 +1,12 @@
 package userpresence
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +57,157 @@ exit "$STATUS"
 				t.Errorf("got arguments %q, want %q", args, tc.wantArgs)
 			}
 		})
+	}
+}
+
+// mockCommands replaces fprintd-verify and notify-send with shell scripts and
+// returns the files in which they record their calls.
+func mockCommands(t *testing.T, verify, notify string) (runs, notes string) {
+	t.Helper()
+	bin := t.TempDir()
+	runs = filepath.Join(bin, "runs")
+	notes = filepath.Join(bin, "notes")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("RUNS", runs)
+	t.Setenv("NOTES", notes)
+	for name, script := range map[string]string{"fprintd-verify": verify, "notify-send": notify} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return runs, notes
+}
+
+const (
+	// Succeeds from run number $MATCH_ON onwards.
+	mockVerify = `echo run >> "$RUNS"
+if [ "$(wc -l < "$RUNS")" -ge "$MATCH_ON" ]; then exit 0; fi
+echo "Verify result: $FAILURE (done)"
+exit 1
+`
+	// Logs one line per call and reports the notification ID.
+	mockNotify = `echo "$*" | tr '\n' ' ' >> "$NOTES"
+echo >> "$NOTES"
+echo 42
+`
+)
+
+func confirm(t *testing.T, up *UserPresence) Result {
+	t.Helper()
+	ch, err := up.ConfirmPresence("test", [32]byte{}, [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("fingerprint mock timed out")
+		return Result{}
+	}
+}
+
+// waitForPrompt waits until the last notification is out, then returns all of
+// them.
+func waitForPrompt(t *testing.T, up *UserPresence, notes string) []string {
+	t.Helper()
+	up.promptMu.Lock()
+	defer up.promptMu.Unlock()
+	sent, err := os.ReadFile(notes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(sent)), "\n")
+}
+
+func TestConfirmPresenceRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name, matchOn, failure, last string
+		wantOK                       bool
+		wantRuns                     int
+	}{
+		{"second attempt", "2", "verify-no-match", "Fingerprint verified.", true, 2},
+		{"never matches", "9", "verify-no-match", "not recognized after 3 attempts.", false, 3},
+		{"other error", "9", "verify-unknown-error", "verify-unknown-error", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs, notes := mockCommands(t, mockVerify, mockNotify)
+			t.Setenv("MATCH_ON", tc.matchOn)
+			t.Setenv("FAILURE", tc.failure)
+			up := New("")
+
+			if result := confirm(t, up); result.OK != tc.wantOK {
+				t.Errorf("got %+v, want OK=%v", result, tc.wantOK)
+			}
+			lines := waitForPrompt(t, up, notes)
+
+			ran, err := os.ReadFile(runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(ran), "\n"); got != tc.wantRuns {
+				t.Errorf("got %d attempts, want %d", got, tc.wantRuns)
+			}
+			for i, line := range lines {
+				if got := strings.Contains(line, "-r 42"); got != (i > 0) {
+					t.Errorf("notification %d replaces previous = %v: %s", i, got, line)
+				}
+			}
+			if tc.wantRuns > 1 && !strings.Contains(lines[1], "try again (2/3)") {
+				t.Errorf("got second notification %q", lines[1])
+			}
+			last := lines[len(lines)-1]
+			if !strings.Contains(last, tc.last) || !strings.Contains(last, "-u normal") {
+				t.Errorf("got last notification %q, want normal urgency and %q", last, tc.last)
+			}
+		})
+	}
+}
+
+func TestResentRequestReplacesNotification(t *testing.T) {
+	_, notes := mockCommands(t, mockVerify, mockNotify)
+	t.Setenv("MATCH_ON", "9")
+	t.Setenv("FAILURE", "verify-no-match")
+	up := New("")
+
+	confirm(t, up)
+	first := len(waitForPrompt(t, up, notes))
+	confirm(t, up)
+	lines := waitForPrompt(t, up, notes)
+
+	if got := lines[first]; !strings.Contains(got, "-r 42") {
+		t.Errorf("resent request added a notification: %q", got)
+	}
+}
+
+func TestResultDoesNotWaitForFinalNotification(t *testing.T) {
+	_, notes := mockCommands(t, "exit 0\n", `case "$*" in *verified*) sleep 1 ;; esac
+`+mockNotify)
+	up := New("")
+
+	if result := confirm(t, up); !result.OK {
+		t.Fatalf("got %+v", result)
+	}
+	if sent, _ := os.ReadFile(notes); strings.Contains(string(sent), "verified") {
+		t.Error("result was delivered after the final notification")
+	}
+	waitForPrompt(t, up, notes)
+}
+
+func TestNotifyFailureDoesNotBlockVerification(t *testing.T) {
+	mockCommands(t, "exit 0\n", "echo 'no session bus' >&2\nexit 1\n")
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	up := New("")
+
+	if result := confirm(t, up); !result.OK {
+		t.Errorf("got %+v", result)
+	}
+	up.promptMu.Lock() // Wait for the goroutine to stop logging.
+	defer up.promptMu.Unlock()
+	if !strings.Contains(logs.String(), "no session bus") {
+		t.Errorf("notify-send's error is missing from the log:\n%s", logs.String())
 	}
 }
 
