@@ -15,7 +15,10 @@ The daemon creates a virtual FIDO2 HID device via `/dev/uhid` that browsers disc
   - TPM: Nuvoton TPM 2.0 (`/dev/tpmrm0`)
   - OS: Linux Mint 27, Linux 7.0
 
-Other laptops with a TPM 2.0 and an fprintd-compatible fingerprint reader should work as well.
+See the [tested fingerprint readers](docs/COMPATIBILITY.md#tested-fingerprint-readers)
+and [tested operating systems](docs/COMPATIBILITY.md#tested-operating-systems)
+for the checks performed on each setup. To add a result, follow the
+[contributor guide](AGENTS.md) and include the reader revision, OS and kernel in your PR.
 
 ## Features
 
@@ -32,27 +35,47 @@ Other laptops with a TPM 2.0 and an fprintd-compatible fingerprint reader should
 
 ## Quick Start
 
+Download the package for your distribution and its matching `.sha256` file
+from [GitHub Releases](https://github.com/mc256/tpm-fido2-thinkpad-linux/releases).
+For a release candidate, extract both from the release PR's Actions artifact.
+The examples use version 0.2.0 on x86-64. After installation, complete
+[User Setup](#user-setup) and [start the service](#start-the-service).
+
 ### Ubuntu 24.04 and 26.04 on amd64
 
-The same package works on both releases. It is built on 24.04.
-
-Download the `.deb` and its `.deb.sha256` file from the
-[latest release](https://github.com/mc256/tpm-fido2-thinkpad-linux/releases/latest).
-Run these commands in the download directory, using the version you downloaded.
+The package is built on Ubuntu 24.04. Installation, dependency resolution,
+the binary and udev rules have been checked on both releases.
 
 ```bash
-version=0.1.0
+version=0.2.0
 package="tpm-fido_${version}_amd64.deb"
 sha256sum --check "$package.sha256" && sudo apt install "./$package"
-/usr/bin/tpm-fido --version
 ```
 
-The package installs a systemd user unit and device rules. It leaves service
-activation and group membership up to you. Follow [User Setup](#user-setup),
-then reboot to apply the group changes and load the UHID module. From your
-desktop session, run the following commands.
+### Fedora on x86_64
 
 ```bash
+package=tpm-fido-0.2.0-1.x86_64.rpm
+sha256sum --check "$package.sha256" && sudo dnf install "./$package"
+```
+
+### Arch Linux on x86_64
+
+Use an up-to-date Arch system and install the local package with pacman.
+
+```bash
+package=tpm-fido-0.2.0-1-x86_64.pkg.tar.zst
+sha256sum --check "$package.sha256" && sudo pacman -U "./$package"
+```
+
+### Start the service
+
+The packages install a systemd user unit and device rules. Activation is
+opt-in. After [User Setup](#user-setup), reboot to apply the group changes
+and load UHID. Run these commands in your desktop session.
+
+```bash
+/usr/bin/tpm-fido --version
 systemctl --user daemon-reload
 systemctl --user enable --now tpm-fido.service
 systemctl --user status tpm-fido.service
@@ -65,10 +88,14 @@ the packaged unit and restart the service. After a package upgrade, use
 `systemctl --user restart tpm-fido` to load the new binary.
 
 For a Snap browser, connect its [U2F interface](#snap-browser-notes) if needed.
-To uninstall, run `systemctl --user disable --now tpm-fido` followed by
-`sudo apt remove tpm-fido`. Your credential store stays in your home directory.
+To uninstall, run `systemctl --user disable --now tpm-fido`, then remove
+`tpm-fido` with `sudo apt remove tpm-fido`, `sudo dnf remove tpm-fido` or
+`sudo pacman -R tpm-fido`. Your credential store stays in your home directory.
 
 ### Build from source
+
+The source installer below targets Ubuntu. For native packages, see
+[Building the release candidate](docs/RELEASING.md#verify-the-candidate).
 
 ```bash
 git clone https://github.com/mc256/tpm-fido2-thinkpad-linux.git
@@ -95,18 +122,21 @@ After installation, open your browser and test at [webauthn.io](https://webauthn
 
 ### User Setup
 
+Only grant device access to trusted accounts. Access to `/dev/uhid` allows
+the creation of virtual input devices. Choose one command for your install.
+
 ```bash
-# Grant TPM access
-sudo usermod -aG tss $USER
-
-# Grant uhid access
-sudo usermod -aG plugdev $USER
-
-# Log out and back in for group changes to take effect
-
-# Enroll a fingerprint (if not already done)
-fprintd-enroll
+# Ubuntu package or Ubuntu source installer
+sudo usermod -aG tss,plugdev "$USER"
 ```
+
+```bash
+# Arch Linux or Fedora package
+sudo usermod -aG tss,tpm-fido "$USER"
+```
+
+Enroll a finger with `fprintd-enroll` if needed. After rebooting, run
+`id -nG` to check group membership and [start the service](#start-the-service).
 
 ## System Tray Icon
 
@@ -187,6 +217,10 @@ systemctl --user enable --now tpm-fido
 
 Once the service is running, registering or signing in with a passkey triggers a fingerprint prompt via a desktop notification. Touch your fingerprint sensor to approve.
 
+A mismatch allows up to three scans within the same 30-second request.
+The daemon updates one notification when the desktop supports replacement.
+Other reader errors end the request immediately.
+
 ```bash
 # Check service status
 systemctl --user status tpm-fido
@@ -215,7 +249,7 @@ mkdir -p ~/.config/tpm-fido
 cp contrib/tpm-fido.conf.sample ~/.config/tpm-fido/config
 ```
 
-For the Debian package, the sample is in
+For packaged installations, the sample is in
 `/usr/share/doc/tpm-fido/examples/tpm-fido.conf.sample`.
 Restart the user service after changing the file.
 
@@ -251,11 +285,12 @@ Use `fprintd-list $USER` to see which fingers you have enrolled, and
 3. Fingerprint verification confirms user presence
 4. The TPM signs the assertion, which is returned to the browser
 
-Before signing in, a browser may ask which of several credentials this key holds
-(`up=false`). The daemon answers without a fingerprint scan. The answer is marked
-as neither user-present nor user-verified, so sites must not accept it as a
-sign-in, and it contains no account names. Any program that can open the virtual
-key can send such a request.
+Before sign-in, a browser can check a supplied list of credential IDs with
+`up=false`. This avoids a duplicate scan. Any application with device access
+can check IDs it already knows and receive a signature with the user-presence
+and user-verification flags clear. Sites must reject that response for sign-in.
+Silent requests cannot enumerate stored accounts or use `hmac-secret`.
+Requests for user verification (`uv=true`) still require a scan.
 
 Key handles are a concatenation of the TPM child key's public/private blobs and a random seed. They can only be used on the same TPM that created them.
 
@@ -278,8 +313,8 @@ tpm-keys       # List saved passkeys with numeric IDs
 tpm-rm 0       # Confirm removal of the entry currently numbered 0
 ```
 
-With the Ubuntu package, use `source /usr/share/tpm-fido/helper-funcs.sh`.
-The helpers use Python 3 and `pgrep` from `procps`. Review the site and user
+With a packaged installation, use `source /usr/share/tpm-fido/helper-funcs.sh`.
+The helpers use Python 3 and `pgrep` from `procps` or `procps-ng`. Review the site and user
 before confirming deletion. The helper saves the previous file as
 `credentials.json.bak`. Run `tpm-keys` again after each change because the
 indices can shift. Removing local metadata does not revoke a passkey on a site.
@@ -311,10 +346,9 @@ sudo usermod -aG tss $USER
 ```
 
 ### "Permission denied" on /dev/uhid
-```bash
-sudo usermod -aG plugdev $USER
-# Log out and back in
-```
+Check [User Setup](#user-setup). The Ubuntu rule uses `plugdev`. The Arch and
+Fedora packages create a dedicated `tpm-fido` group. If an older source rule
+exists in `/etc/udev/rules.d/`, it can override the package rule under `/usr/lib/`.
 
 ### Fingerprint prompt doesn't appear
 - Check fingerprints are enrolled: `fprintd-list $USER`
@@ -323,12 +357,12 @@ sudo usermod -aG plugdev $USER
 
 ### Service won't start after reboot
 - Ensure uhid module loads: `lsmod | grep uhid`
-- If not: `sudo modprobe uhid` and check `/etc/modules-load.d/uhid.conf` exists
+- Run `sudo modprobe uhid` if needed. Check `/usr/lib/modules-load.d/tpm-fido.conf` for packages or `/etc/modules-load.d/uhid.conf` for source installs.
 
 ## Tests and releases
 
-Run `go test -race ./...` for the Go suite and `make test-deb VERSION=v0.1.0`
-to build and exercise an Ubuntu package. See the [release guide](docs/RELEASING.md)
+Run `go test -race ./...` for the Go suite and `make test-packages VERSION=v0.2.0`
+to build and test all three packages. See the [release guide](docs/RELEASING.md)
 for version selection, QA, and publishing.
 
 ## License

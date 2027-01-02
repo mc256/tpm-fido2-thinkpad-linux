@@ -1,0 +1,2 @@
+# Only members of this dedicated group may create virtual HID devices.
+KERNEL=="uhid", MODE="0660", GROUP="tpm-fido"

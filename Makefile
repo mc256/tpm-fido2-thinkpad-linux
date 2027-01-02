@@ -17,7 +17,7 @@ CC := musl-gcc
 CGO_ENABLED := 1
 STATIC_LDFLAGS := -linkmode external -extldflags '-static' $(LDFLAGS)
 
-.PHONY: all clean build static static-nocgo test install install-daemon uninstall dist dist-complete deb test-deb help
+.PHONY: all clean build static static-nocgo test install install-daemon uninstall dist dist-complete deb test-deb rpm arch packages test-packages help
 
 # Default target
 all: static
@@ -49,12 +49,20 @@ test:
 	go test -v ./...
 
 # Release builds accept only a stable SemVer tag. Pass it as data to the script.
-deb test-deb: export RELEASE_TAG := $(VERSION)
-deb:
-	./scripts/build-deb.sh "$$RELEASE_TAG"
+deb rpm arch packages test-deb test-packages: export RELEASE_TAG := $(VERSION)
+deb rpm arch:
+	./scripts/build-packages.sh "$$RELEASE_TAG" $@
 
 test-deb: deb
 	./scripts/test-deb.sh "$$RELEASE_TAG"
+
+packages:
+	./scripts/build-packages.sh "$$RELEASE_TAG"
+
+test-packages: packages
+	./scripts/test-packages.sh "$$RELEASE_TAG"
+	./scripts/test-distro.sh "$$RELEASE_TAG" arch
+	./scripts/test-distro.sh "$$RELEASE_TAG" fedora
 
 # Install to local system
 install: static
@@ -182,8 +190,10 @@ help:
 	@echo "  make build         - Build dynamic binary (development)"
 	@echo "  make static-nocgo  - Build pure Go static binary (no C deps)"
 	@echo "  make test          - Run tests"
-	@echo "  make deb VERSION=v0.1.0      - Build an Ubuntu amd64 package and checksum"
-	@echo "  make test-deb VERSION=v0.1.0 - Build and smoke-test the package"
+	@echo "  make deb|rpm|arch VERSION=v0.2.0 - Build one package and checksum"
+	@echo "  make packages VERSION=v0.2.0     - Build Ubuntu, Fedora and Arch packages"
+	@echo "  make test-deb VERSION=v0.2.0     - Build and smoke-test the Ubuntu package"
+	@echo "  make test-packages VERSION=v0.2.0 - Build and test all packages with Docker"
 	@echo "  make install       - Install binary and Chrome manifest locally"
 	@echo "  make install-daemon - Install daemon mode (virtual HID device)"
 	@echo "  make uninstall     - Remove installed files"
