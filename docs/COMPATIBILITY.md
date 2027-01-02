@@ -15,6 +15,9 @@ versions were not reported.
 
 ## Tested operating systems
 
+[Release PR #11][pr11] records the v0.2.0 candidate results. The checks
+linked below show how to repeat the package tests.
+
 | OS | Environment | tpm-fido | Checks and outcome | Evidence |
 | --- | --- | --- | --- | --- |
 | Ubuntu 24.04 | Clean container | v0.1.0 amd64 `.deb` | Package installed, dependencies resolved, binary ran and udev rules verified. | [Package report][ubuntu] |
@@ -40,5 +43,6 @@ serial numbers, account details, biometric data, passkeys and raw logs.
 
 [p14s]: https://github.com/mc256/tpm-fido2-thinkpad-linux/blob/a2d75a69b44ef80f995f5d53194207c2e619b734/Readme.md#tested-hardware
 [pr8]: https://github.com/mc256/tpm-fido2-thinkpad-linux/pull/8
+[pr11]: https://github.com/mc256/tpm-fido2-thinkpad-linux/pull/11
 [distro]: ../scripts/test-distro.sh
 [ubuntu]: https://github.com/mc256/tpm-fido2-thinkpad-linux/commit/65a9a729d0daf598bcd1c6437cbcd1b277f443cd

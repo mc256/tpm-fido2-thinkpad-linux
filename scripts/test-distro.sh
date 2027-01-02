@@ -27,7 +27,8 @@ tar -cf - test_native_msg.py -C dist "$package" "$package.sha256" |
                 pacman -Qkk tpm-fido
                 ;;
             fedora)
-                dnf -y --setopt=install_weak_deps=False install "./$package" python3 procps-ng
+                # The Fedora container sets tsflags=nodocs by default.
+                dnf -y --setopt=tsflags= --setopt=install_weak_deps=False install "./$package" python3 procps-ng
                 rpm -V tpm-fido
                 ;;
             *) exit 1 ;;
