@@ -1,0 +1,15 @@
+# The release build supplies the same staged static binary as the .deb and RPM.
+pkgname=tpm-fido
+pkgver=${TPM_FIDO_VERSION:?Run scripts/build-packages.sh from the repository}
+pkgrel=1
+pkgdesc='TPM-backed FIDO2 authenticator with fingerprint verification'
+arch=('x86_64')
+url='https://github.com/mc256/tpm-fido2-thinkpad-linux'
+license=('MIT')
+depends=('fprintd' 'libnotify' 'systemd' 'tpm2-tss')
+optdepends=('python: resident passkey helpers' 'procps-ng: safe passkey removal')
+options=('!strip' '!debug')
+
+package() {
+    cp -a "$startdir/root/usr" "$pkgdir/"
+}

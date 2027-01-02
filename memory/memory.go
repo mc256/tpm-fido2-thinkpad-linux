@@ -8,13 +8,14 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
 type Mem struct {
 	masterPrivateKey []byte
-	signCounter      uint32
+	signCounter      atomic.Uint32
 }
 
 func New() (*Mem, error) {
@@ -24,8 +25,7 @@ func New() (*Mem, error) {
 }
 
 func (m *Mem) Counter() uint32 {
-	m.signCounter++
-	return m.signCounter
+	return m.signCounter.Add(1)
 }
 
 func (m *Mem) RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, error) {

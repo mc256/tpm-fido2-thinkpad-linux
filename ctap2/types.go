@@ -79,7 +79,7 @@ type GetAssertionRequest struct {
 	ClientDataHash    []byte                          `cbor:"2,keyasint"`
 	AllowList         []PublicKeyCredentialDescriptor `cbor:"3,keyasint,omitempty"`
 	Extensions        map[string]interface{}          `cbor:"4,keyasint,omitempty"`
-	Options           map[string]bool                 `cbor:"5,keyasint,omitempty"`
+	Options           map[string]*bool                `cbor:"5,keyasint,omitempty"`
 	PinUvAuthParam    []byte                          `cbor:"6,keyasint,omitempty"`
 	PinUvAuthProtocol uint                            `cbor:"7,keyasint,omitempty"`
 }
