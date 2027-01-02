@@ -2,6 +2,7 @@ package userpresence
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -36,7 +37,8 @@ exit "$STATUS"
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("STATUS", tc.status)
-			ch, err := New(tc.finger).ConfirmPresence("test", [32]byte{}, [32]byte{})
+			up := New(tc.finger)
+			ch, err := up.ConfirmPresence("test", [32]byte{}, [32]byte{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,6 +51,9 @@ exit "$STATUS"
 			case <-time.After(5 * time.Second):
 				t.Fatal("fingerprint mock timed out")
 			}
+			// Keep the mock PATH until the final notification has finished.
+			up.promptMu.Lock()
+			up.promptMu.Unlock()
 			args, err := os.ReadFile(os.Getenv("ARGS"))
 			if err != nil {
 				t.Fatal(err)
@@ -170,13 +175,37 @@ func TestResentRequestReplacesNotification(t *testing.T) {
 	t.Setenv("FAILURE", "verify-no-match")
 	up := New("")
 
+	// Resubmit as soon as we get the result, without awaiting the last notification.
 	confirm(t, up)
-	first := len(waitForPrompt(t, up, notes))
 	confirm(t, up)
 	lines := waitForPrompt(t, up, notes)
+	const perRequest = maxAttempts + 1
+	if len(lines) != 2*perRequest {
+		t.Fatalf("expected two full sets of notifications, got %q", lines)
+	}
 
-	if got := lines[first]; !strings.Contains(got, "-r 42") {
+	if got := lines[perRequest]; !strings.Contains(got, "-r 42") {
 		t.Errorf("resent request added a notification: %q", got)
+	}
+}
+
+func TestRetryPromptHonorsVerificationDeadline(t *testing.T) {
+	runs, _ := mockCommands(t, mockVerify, "exec sleep 3\n")
+	t.Setenv("MATCH_ON", "2")
+	t.Setenv("FAILURE", "verify-no-match")
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	reason, err := New("").verifyWithRetries(ctx, "test")
+	if err == nil || reason != "timed out waiting for touch." {
+		t.Fatalf("got %q, %v, want a timeout", reason, err)
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Errorf("retry notification outlasted the request deadline: %v", elapsed)
+	}
+	if got, err := os.ReadFile(runs); err != nil || string(got) != "run\n" {
+		t.Errorf("expected just one attempt, got %q, %v", got, err)
 	}
 }
 

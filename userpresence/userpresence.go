@@ -40,9 +40,8 @@ type UserPresence struct {
 }
 
 type request struct {
-	timeout          time.Duration
+	deadline         time.Time
 	pendingResult    chan Result
-	extendTimeout    chan time.Duration
 	challengeParam   [32]byte
 	applicationParam [32]byte
 }
@@ -65,31 +64,19 @@ func (up *UserPresence) ConfirmPresence(prompt string, challengeParam, applicati
 	up.mu.Lock()
 	defer up.mu.Unlock()
 
-	timeout := 30 * time.Second
-
 	if up.activeRequest != nil {
 		if challengeParam != up.activeRequest.challengeParam || applicationParam != up.activeRequest.applicationParam {
 			return nil, errors.New("other request already in progress")
 		}
 
-		extendTimeoutChan := up.activeRequest.extendTimeout
-
-		go func() {
-			select {
-			case extendTimeoutChan <- timeout:
-			case <-time.After(2 * time.Second):
-			}
-		}()
-
 		return up.activeRequest.pendingResult, nil
 	}
 
 	up.activeRequest = &request{
-		timeout:          timeout,
+		deadline:         time.Now().Add(30 * time.Second),
 		challengeParam:   challengeParam,
 		applicationParam: applicationParam,
-		pendingResult:    make(chan Result),
-		extendTimeout:    make(chan time.Duration),
+		pendingResult:    make(chan Result, 1),
 	}
 
 	go up.promptFingerprint(up.activeRequest, prompt)
@@ -98,39 +85,32 @@ func (up *UserPresence) ConfirmPresence(prompt string, challengeParam, applicati
 }
 
 func (up *UserPresence) promptFingerprint(req *request, prompt string) {
-	sendResult := func(r Result) {
-		select {
-		case req.pendingResult <- r:
-		case <-time.After(2 * time.Second):
-			// Client likely gone
-		}
-
-		up.mu.Lock()
-		up.activeRequest = nil
-		up.mu.Unlock()
-	}
-
 	up.promptMu.Lock()
 	defer up.promptMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), req.timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), req.deadline)
 	defer cancel()
 
 	log.Printf("userpresence: prompt=%s", prompt)
 
 	message := prompt + "\n\n" + touchSensorPrompt
-	up.notifyPrompt(message)
+	up.notifyPrompt(ctx, message)
 
 	failure, err := up.verifyWithRetries(ctx, message)
 
 	// Deliver the result before the final notification: a slow notification
 	// daemon must not make the caller time out after a successful scan.
-	sendResult(Result{OK: err == nil, Error: err})
+	// Retire this request before the caller can immediately resubmit it.
+	// A buffered result also lets us finish if the caller already timed out.
+	up.mu.Lock()
+	up.activeRequest = nil
+	up.mu.Unlock()
+	req.pendingResult <- Result{OK: err == nil, Error: err}
 
 	if err != nil {
-		up.notify("Fingerprint verification failed: "+failure, "-u", "normal", "-t", "10000")
+		up.notify(context.Background(), "Fingerprint verification failed: "+failure, "-u", "normal", "-t", "10000")
 	} else {
-		up.notify("Fingerprint verified.", "-u", "normal", "-t", "2000", "-e")
+		up.notify(context.Background(), "Fingerprint verified.", "-u", "normal", "-t", "2000", "-e")
 	}
 }
 
@@ -164,7 +144,7 @@ func (up *UserPresence) verifyWithRetries(ctx context.Context, message string) (
 			return fmt.Sprintf("not recognized after %d attempts.", maxAttempts), err
 		}
 
-		up.notifyPrompt(fmt.Sprintf("%s\n\nNot recognized, try again (%d/%d).", message, attempt+1, maxAttempts))
+		up.notifyPrompt(ctx, fmt.Sprintf("%s\n\nNot recognized, try again (%d/%d).", message, attempt+1, maxAttempts))
 	}
 }
 
@@ -198,14 +178,14 @@ func lastLine(output string, err error) string {
 }
 
 // notifyPrompt asks for a scan. It is critical so that it stays visible.
-func (up *UserPresence) notifyPrompt(body string) {
-	up.notify(body, "-u", "critical", "-t", "30000")
+func (up *UserPresence) notifyPrompt(ctx context.Context, body string) {
+	up.notify(ctx, body, "-u", "critical", "-t", "30000")
 }
 
 // notify shows a desktop notification, replacing the previous one if any.
 // It waits briefly for notify-send to report the notification's ID.
-func (up *UserPresence) notify(body string, options ...string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (up *UserPresence) notify(ctx context.Context, body string, options ...string) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
 	args := append([]string{"-p"}, options...)
