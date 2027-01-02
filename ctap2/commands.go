@@ -27,6 +27,7 @@ const (
 	StatusMissingParameter       = 0x14
 	StatusLimitExceeded          = 0x15
 	StatusUnsupportedExtension   = 0x16
+	StatusUnsupportedOption      = 0x2B
 	StatusCredentialExcluded     = 0x19
 	StatusProcessing             = 0x21
 	StatusInvalidCredential      = 0x22
